@@ -38,7 +38,7 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
 await app.StartAsync();
 if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     await gate.WaitAsync();
-    try { await RunRedirectFixture(app.Lifetime.ApplicationStopping); }
+    try { await RunProbe(app.Lifetime.ApplicationStopping); }
     catch (Exception ex) { Console.WriteLine("PROBE_ERROR " + ex.GetType().Name); }
     finally { gate.Release(); }
 }
@@ -60,7 +60,8 @@ static async Task<object> RunProbe(CancellationToken ct) {
             var options = new RestClientOptions(url.GetLeftPart(UriPartial.Authority)) {
                 UserAgent = target == "Ozon" ? "Mozilla/5.0 ^(Windows NT 10.0; Win64; x64^) AppleWebKit/537.36 ^(KHTML, like Gecko^) Chrome/157.0.0.0 Safari/537.36" : "Mozilla/5.0",
                 Timeout = TimeSpan.FromSeconds(15),
-                FollowRedirects = false,
+                FollowRedirects = true,
+                MaxRedirects = 1,
                 CookieContainer = jar
             };
             using var client = new RestClient(options);
@@ -81,7 +82,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
                 } catch (Exception ex) { parseError = ex.GetType().Name; }
             }
             Record(new { target, mode, method = method.ToString(), status = (int)response.StatusCode,
-                requestedVersion = request.Version.ToString(), location = SafeLocation(Header(response, "Location"), url),
+                followRedirects = true, maxRedirects = 1, requestedVersion = request.Version.ToString(), location = SafeLocation(Header(response, "Location"), url),
                 setCookie = Header(response, "Set-Cookie") != null,
                 contentType = response.ContentType, httpVersion = response.Version?.ToString(),
                 cookiesEnabled = jar != null, storedCookieCount = jar?.Count, applicableCookieCount = jar?.GetCookies(url).Count,
@@ -94,8 +95,8 @@ static async Task<object> RunProbe(CancellationToken ct) {
         }
     }
     var jar = new CookieContainer();
-    await Check("Ozon", "http2-get-cookie-jar-first-hop", endpoint, Method.Get, jar);
-    // Single first-hop diagnostic; do not replay tokens or follow uncertain redirects.
+    await Check("Ozon", "http2-get-cookie-jar-one-redirect", endpoint, Method.Get, jar);
+    // Single bounded standard redirect diagnostic; no retries, no externally supplied credentials.
     var result = new { runId, steps = results };
     Console.WriteLine("PROBE_RESULT " + JsonSerializer.Serialize(result));
     return result;
