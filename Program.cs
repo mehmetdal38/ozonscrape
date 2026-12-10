@@ -232,12 +232,14 @@ static async Task RunProxyMatrix(CancellationToken ct) {
     async Task<bool> Test(string kind, string path, Method method, Version version, bool jarEnabled, bool follow) {
         try {
             var jar = jarEnabled ? new CookieContainer() : null;
-            var options = new RestClientOptions(host) {
+            var options = new RestClientOptions(kind == "ozon" ? "https://www.ozon.ru" : host) {
+                UserAgent = kind == "ozon" ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36" : null,
                 Proxy = new WebProxy(proxyUri) { Credentials = new NetworkCredential(user, password) },
                 CookieContainer = jar, FollowRedirects = follow, MaxRedirects = 1, Timeout = TimeSpan.FromSeconds(12)
             };
             using var client = new RestClient(options);
             var request = new RestRequest(path, method) { Version = version };
+            if (kind == "ozon") { request.AddHeader("accept", "application/json"); request.AddHeader("accept-language", "tr-TR,tr;q=0.9"); }
             if (method == Method.Post) request.AddJsonBody(new { diagnostic = "synthetic" });
             var response = await client.ExecuteAsync(request, ct);
             var status = (int)response.StatusCode;
@@ -263,6 +265,14 @@ static async Task RunProxyMatrix(CancellationToken ct) {
             Console.WriteLine("PROXY_MATRIX " + JsonSerializer.Serialize(new { kind, method = method.ToString(), requestedVersion = version.ToString(), jarEnabled, follow, error = ex.GetType().Name }));
             return false;
         }
+    }
+    if (Environment.GetEnvironmentVariable("PROBE_MATRIX_TARGET") == "ozon") {
+        const string ozonPage = "/highlight/tovary-iz-turtsii-935137/?layout_container=default&page=8";
+        foreach (var version in new[] { HttpVersion.Version11, HttpVersion.Version20 })
+            foreach (var jar in new[] { false, true })
+                foreach (var follow in new[] { false, true })
+                    await Test("ozon", "https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2?url=" + Uri.EscapeDataString(ozonPage), Method.Get, version, jar, follow);
+        goto Finished;
     }
     foreach (var version in new[] { HttpVersion.Version11, HttpVersion.Version20 }) {
         foreach (var method in new[] { Method.Get, Method.Post }) {
