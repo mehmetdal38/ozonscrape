@@ -32,7 +32,7 @@ await app.WaitForShutdownAsync();
 static async Task<object> RunProbe(CancellationToken ct) {
     const string baseUrl = "https://www.ozon.ru";
     const string apiPath = "/api/entrypoint-api.bx/page/json/v2";
-    const string page = "/highlight/tovary-iz-turtsii-935137/?__rr=1&abt_att=1&layout_container=default&layout_page_index=8&page=8&paginator_token=3635012&search_page_state=ciwaJ-TXXX6MZuUhtFdDLgcY3pF5oMltXWSTilziRKjeu100djjeo3MHAzk4Bm8g6D0XV5aWhlyX1QfOSPMygUoVgKqtxziLkMZH8k-NnOjHtjpO5FSJzQDGj8pKECBq23I_wqo%3D&start_page_id=3c409172096ee83c8adf7c86e022583c";
+    const string page = "/highlight/tovary-iz-turtsii-935137/?__rr=1&abt_att=1&category=6500&layout_container=default&layout_page_index=8&page=8&paginator_token=3635012&search_page_state=ciwaJ-TXXX6MZuUhtFdDLgcY3pF5oMltXWSTilziRKjeu100djjeo3MHAzk4Bm8g6D0XV5aWhlyX1QfOSPMygUoVgKqtxziLkMZH8k-NnOjHtjpO5FSJzQDGj8pKECBq23I_wqo%3D&start_page_id=3c409172096ee83c8adf7c86e022583c";
     var endpoint = new Uri(baseUrl + apiPath + "?url=" + Uri.EscapeDataString(page));
     var results = new List<object>();
     var runId = Guid.NewGuid().ToString("N");
@@ -53,7 +53,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
             if (target == "Ozon") {
                 request.AddHeader("accept", "application/json");
                 request.AddHeader("accept-language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
-                if (method == Method.Post) request.AddHeader("content-type", "application/json");
+                request.AddHeader("content-type", "application/json");
             }
             var response = await client.ExecuteAsync(request, ct);
             int? productCount = null;
@@ -78,25 +78,8 @@ static async Task<object> RunProbe(CancellationToken ct) {
             return null;
         }
     }
-    var first = await Check("Ozon", "http2-no-cookie-no-redirect", endpoint, Method.Post, null);
-    // A possible challenge or access denial ends Ozon diagnostics. Never replay a challenge.
-    if (first == null || IsBlocked(first) || IsUncertainRedirect(first, endpoint) || (int)first.StatusCode == 0) {
-        Record(new { target = "Ozon", mode = "cookie-container", skipped = "Initial response is blocked, uncertain or unavailable" });
-        Record(new { target = "Ozon", mode = "normal-redirect", skipped = "No confirmed ordinary redirect to follow" });
-    } else {
-        await Task.Delay(2000, ct);
-        var jar = new CookieContainer();
-        var session = await Check("Ozon", "http2-cookie-container", endpoint, Method.Post, jar);
-        if (session != null && !IsBlocked(session) && !IsUncertainRedirect(session, endpoint)
-            && IsRedirect(session) && Uri.TryCreate(endpoint, Header(session, "Location"), out var next)
-            && next != endpoint && next.Scheme == "https" && next.Host == endpoint.Host && next.Port == endpoint.Port) {
-            // One ordinary redirect only; never automatically follow an unexamined chain.
-            await Task.Delay(2000, ct);
-            var nextMethod = (int)session.StatusCode is 301 or 302 or 303 ? Method.Get : Method.Post;
-            await Check("Ozon", "http2-normal-redirect-one-hop", next, nextMethod, jar);
-        } else Record(new { target = "Ozon", mode = "normal-redirect", skipped = "No confirmed ordinary redirect to follow" });
-    }
-    await Check("Akakce", "http2-product-data", new Uri("https://www.akakce.com/arama/?q=" + Uri.EscapeDataString("Mustela Cold Cream Stick 9.2")), Method.Get, null);
+    await Check("Ozon", "http2-get-category-first-hop", endpoint, Method.Get, null);
+    // Single first-hop diagnostic; do not replay tokens or follow uncertain redirects.
     var result = new { runId, steps = results };
     Console.WriteLine("PROBE_RESULT " + JsonSerializer.Serialize(result));
     return result;
