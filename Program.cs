@@ -43,7 +43,7 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     finally { gate.Release(); }
 }
 if (Environment.GetEnvironmentVariable("PROBE_PROXY_ON_START") == "1") {
-    try { await RunProxyConnectivity(app.Lifetime.ApplicationStopping); }
+    try { await RunProxyMatrix(app.Lifetime.ApplicationStopping); }
     catch (Exception ex) { Console.WriteLine("PROXY_TEST_ERROR " + ex.GetType().Name); }
 }
 await app.WaitForShutdownAsync();
@@ -217,4 +217,66 @@ static async Task RunProxyConnectivity(CancellationToken ct) {
             Console.WriteLine("PROXY_TEST " + JsonSerializer.Serialize(new { target = "api.ipify.org", useProxy, error = ex.GetType().Name }));
         }
     }
+}
+
+static async Task RunProxyMatrix(CancellationToken ct) {
+    const string host = "https://httpbingo.org";
+    var address = Environment.GetEnvironmentVariable("PROBE_PROXY_ADDRESS");
+    var user = Environment.GetEnvironmentVariable("PROBE_PROXY_USER");
+    var password = Environment.GetEnvironmentVariable("PROBE_PROXY_PASSWORD");
+    if (!Uri.TryCreate(address, UriKind.Absolute, out var proxyUri) || proxyUri.Scheme != "http" || string.IsNullOrEmpty(user) || string.IsNullOrEmpty(password)) {
+        Console.WriteLine("PROXY_MATRIX_ERROR missing_or_invalid_configuration");
+        return;
+    }
+    int count = 0;
+    async Task<bool> Test(string kind, string path, Method method, Version version, bool jarEnabled, bool follow) {
+        try {
+            var jar = jarEnabled ? new CookieContainer() : null;
+            var options = new RestClientOptions(host) {
+                Proxy = new WebProxy(proxyUri) { Credentials = new NetworkCredential(user, password) },
+                CookieContainer = jar, FollowRedirects = follow, MaxRedirects = 1, Timeout = TimeSpan.FromSeconds(12)
+            };
+            using var client = new RestClient(options);
+            var request = new RestRequest(path, method) { Version = version };
+            if (method == Method.Post) request.AddJsonBody(new { diagnostic = "synthetic" });
+            var response = await client.ExecuteAsync(request, ct);
+            var status = (int)response.StatusCode;
+            string? echoedMethod = null;
+            bool? cookieReceived = null;
+            if (status == 200) {
+                try {
+                    var doc = JObject.Parse(response.Content ?? "{}");
+                    echoedMethod = doc.Value<string>("method");
+                    if (kind == "cookie") cookieReceived = doc.Value<string>("probe_demo") == "synthetic" || doc.SelectToken("cookies.probe_demo")?.ToString() == "synthetic";
+                } catch (Newtonsoft.Json.JsonException) {}
+            }
+            count++;
+            Console.WriteLine("PROXY_MATRIX " + JsonSerializer.Serialize(new {
+                kind, method = method.ToString(), requestedVersion = version.ToString(),
+                actualVersion = response.Version?.ToString(), jarEnabled, follow, status,
+                storedCookieCount = jar?.Count, setCookie = Header(response, "Set-Cookie") != null,
+                echoedMethod, cookieReceived, error = response.ErrorException?.GetType().Name
+            }));
+            return status != 0 && status != 401 && status != 403 && status != 407 && status != 429 && status != 503;
+        } catch (Exception ex) {
+            count++;
+            Console.WriteLine("PROXY_MATRIX " + JsonSerializer.Serialize(new { kind, method = method.ToString(), requestedVersion = version.ToString(), jarEnabled, follow, error = ex.GetType().Name }));
+            return false;
+        }
+    }
+    foreach (var version in new[] { HttpVersion.Version11, HttpVersion.Version20 }) {
+        foreach (var method in new[] { Method.Get, Method.Post }) {
+            if (!await Test("direct", "/anything", method, version, false, false)) goto Finished;
+        }
+        foreach (var follow in new[] { false, true }) {
+            if (!await Test("redirect307", "/redirect-to?url=%2Fanything&status_code=307", Method.Get, version, false, follow)) goto Finished;
+        }
+        foreach (var jar in new[] { false, true }) {
+            foreach (var follow in new[] { false, true }) {
+                if (!await Test("cookie", "/cookies/set?probe_demo=synthetic", Method.Get, version, jar, follow)) goto Finished;
+            }
+        }
+    }
+    Finished:
+    Console.WriteLine("PROXY_MATRIX_COMPLETE " + JsonSerializer.Serialize(new { count, planned = 16 }));
 }
