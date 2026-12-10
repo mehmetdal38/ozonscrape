@@ -42,6 +42,10 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     catch (Exception ex) { Console.WriteLine("PROBE_ERROR " + ex.GetType().Name); }
     finally { gate.Release(); }
 }
+if (Environment.GetEnvironmentVariable("PROBE_PROXY_ON_START") == "1") {
+    try { await RunProxyConnectivity(app.Lifetime.ApplicationStopping); }
+    catch (Exception ex) { Console.WriteLine("PROXY_TEST_ERROR " + ex.GetType().Name); }
+}
 await app.WaitForShutdownAsync();
 
 static async Task<object> RunProbe(CancellationToken ct) {
@@ -180,5 +184,37 @@ static async Task RunRedirectFixture(CancellationToken ct) {
             location = Header(response, "Location"), httpVersion = response.Version?.ToString(),
             storedCookieCount = jar.Count, cookieReceived, error = response.ErrorException?.GetType().Name
         }));
+    }
+}
+
+static async Task RunProxyConnectivity(CancellationToken ct) {
+    const string endpoint = "https://api.ipify.org?format=json";
+    var address = Environment.GetEnvironmentVariable("PROBE_PROXY_ADDRESS");
+    var user = Environment.GetEnvironmentVariable("PROBE_PROXY_USER");
+    var password = Environment.GetEnvironmentVariable("PROBE_PROXY_PASSWORD");
+    if (!Uri.TryCreate(address, UriKind.Absolute, out var proxyUri) || proxyUri.Scheme != "http" || string.IsNullOrEmpty(user) || string.IsNullOrEmpty(password)) {
+        Console.WriteLine("PROXY_TEST_ERROR missing_or_invalid_configuration");
+        return;
+    }
+    foreach (bool useProxy in new[] { false, true }) {
+        try {
+            using var handler = new HttpClientHandler { UseProxy = useProxy, AllowAutoRedirect = false, UseCookies = false };
+            if (useProxy) handler.Proxy = new WebProxy(proxyUri) { Credentials = new NetworkCredential(user, password) };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+            using var response = await client.GetAsync(endpoint, ct);
+            string? ip = null;
+            if (response.IsSuccessStatusCode) {
+                var body = await response.Content.ReadAsStringAsync(ct);
+                var candidate = JObject.Parse(body).Value<string>("ip");
+                if (IPAddress.TryParse(candidate, out var parsed)) ip = parsed.ToString();
+            }
+            Console.WriteLine("PROXY_TEST " + JsonSerializer.Serialize(new {
+                target = "api.ipify.org", useProxy, status = (int)response.StatusCode, ip, httpVersion = response.Version.ToString()
+            }));
+        } catch (HttpRequestException ex) {
+            Console.WriteLine("PROXY_TEST " + JsonSerializer.Serialize(new { target = "api.ipify.org", useProxy, status = (int?)ex.StatusCode, error = ex.GetType().Name, requestError = ex.HttpRequestError.ToString(), innerError = ex.InnerException?.GetType().Name }));
+        } catch (Exception ex) {
+            Console.WriteLine("PROXY_TEST " + JsonSerializer.Serialize(new { target = "api.ipify.org", useProxy, error = ex.GetType().Name }));
+        }
     }
 }
