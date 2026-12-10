@@ -7,6 +7,15 @@ app.MapGet("/health", () => Results.Ok());
 app.MapPost("/test", async (HttpRequest req, CancellationToken ct) => {
     var key = Environment.GetEnvironmentVariable("PROBE_KEY");
     if (string.IsNullOrEmpty(key) || req.Headers["X-Probe-Key"].ToString() != key) return Results.Unauthorized();
+    return Results.Json(await RunProbe(ct));
+});
+if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
+    var result = await RunProbe(CancellationToken.None);
+    Console.WriteLine("PROBE_RESULT " + System.Text.Json.JsonSerializer.Serialize(result));
+}
+app.Run();
+
+static async Task<object> RunProbe(CancellationToken ct) {
     using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
     using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
     async Task<object> Check(string target, HttpMethod method, string url) {
@@ -20,6 +29,5 @@ app.MapPost("/test", async (HttpRequest req, CancellationToken ct) => {
     }
     var ozon = await Check("Ozon", HttpMethod.Post, "https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2?url=" + Uri.EscapeDataString("/highlight/tovary-iz-turtsii-935137/"));
     var akakce = await Check("Akakce", HttpMethod.Get, "https://www.akakce.com/arama/?q=Mustela");
-    return Results.Json(new { ozon, akakce });
-});
-app.Run();
+    return new { ozon, akakce };
+}
