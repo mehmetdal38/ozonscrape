@@ -20,10 +20,25 @@ app.MapPost("/test", async (HttpRequest req, CancellationToken ct) => {
     try { return Results.Json(await RunProbe(ct)); }
     finally { gate.Release(); }
 });
+// Local-only fixture, active only during the opt-in startup diagnostic.
+if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
+    app.MapGet("/_probe/redirect", (HttpContext context) => {
+        if (context.Connection.RemoteIpAddress is not IPAddress ip || !IPAddress.IsLoopback(ip)) return Results.NotFound();
+        context.Response.Cookies.Append("probe_demo", "synthetic", new CookieOptions { HttpOnly = true, Path = "/", SameSite = SameSiteMode.Lax });
+        Console.WriteLine("REDIRECT_FIXTURE status=307 setCookie=true");
+        return Results.Redirect("/_probe/destination", permanent: false, preserveMethod: true);
+    });
+    app.MapGet("/_probe/destination", (HttpContext context) => {
+        if (context.Connection.RemoteIpAddress is not IPAddress ip || !IPAddress.IsLoopback(ip)) return Results.NotFound();
+        bool received = context.Request.Cookies.TryGetValue("probe_demo", out var value) && value == "synthetic";
+        Console.WriteLine("REDIRECT_FIXTURE destination=200 cookieReceived=" + received);
+        return Results.Json(new { cookieReceived = received, method = context.Request.Method });
+    });
+}
 await app.StartAsync();
 if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     await gate.WaitAsync();
-    try { await RunProbe(app.Lifetime.ApplicationStopping); }
+    try { await RunRedirectFixture(app.Lifetime.ApplicationStopping); }
     catch (Exception ex) { Console.WriteLine("PROBE_ERROR " + ex.GetType().Name); }
     finally { gate.Release(); }
 }
@@ -147,4 +162,23 @@ static int CountOzon(string body) {
         .Count(item => long.TryParse((item["sku"] ?? item["id"])?.ToString(), out var sku) && sku > 0
             && item["mainState"] is JArray states && states.Any(s => s.Value<string>("id") == "name" && !string.IsNullOrWhiteSpace(s.SelectToken("textDS.text")?.ToString()))
             && states.Any(s => s.Value<string>("type") == "priceV2"));
+}
+
+static async Task RunRedirectFixture(CancellationToken ct) {
+    var port = Environment.GetEnvironmentVariable("PORT") ?? "8080";
+    foreach (bool follow in new[] { false, true }) {
+        var jar = new CookieContainer();
+        var options = new RestClientOptions("http://127.0.0.1:" + port) {
+            FollowRedirects = follow, CookieContainer = jar, Timeout = TimeSpan.FromSeconds(10)
+        };
+        using var client = new RestClient(options);
+        var response = await client.ExecuteAsync(new RestRequest("/_probe/redirect", Method.Get) { Version = HttpVersion.Version11 }, ct);
+        bool? cookieReceived = null;
+        if ((int)response.StatusCode == 200) cookieReceived = JObject.Parse(response.Content ?? "{}").Value<bool?>("cookieReceived");
+        Console.WriteLine("REDIRECT_TEST " + JsonSerializer.Serialize(new {
+            target = "local-fixture", followRedirects = follow, status = (int)response.StatusCode,
+            location = Header(response, "Location"), httpVersion = response.Version?.ToString(),
+            storedCookieCount = jar.Count, cookieReceived, error = response.ErrorException?.GetType().Name
+        }));
+    }
 }
