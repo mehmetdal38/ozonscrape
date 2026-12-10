@@ -49,7 +49,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
                 CookieContainer = jar
             };
             using var client = new RestClient(options);
-            var request = new RestRequest(url.PathAndQuery, method);
+            var request = new RestRequest(url.PathAndQuery, method) { Version = HttpVersion.Version20 };
             if (target == "Ozon") {
                 request.AddHeader("accept", "application/json");
                 request.AddHeader("accept-language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
@@ -66,7 +66,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
                 } catch (Exception ex) { parseError = ex.GetType().Name; }
             }
             Record(new { target, mode, method = method.ToString(), status = (int)response.StatusCode,
-                location = SafeLocation(Header(response, "Location"), url),
+                requestedVersion = request.Version.ToString(), location = SafeLocation(Header(response, "Location"), url),
                 setCookie = Header(response, "Set-Cookie") != null,
                 contentType = response.ContentType, httpVersion = response.Version?.ToString(),
                 cookiesEnabled = jar != null, storedCookieCount = jar?.Count,
@@ -78,25 +78,25 @@ static async Task<object> RunProbe(CancellationToken ct) {
             return null;
         }
     }
-    var first = await Check("Ozon", "no-cookie-no-redirect", endpoint, Method.Post, null);
+    var first = await Check("Ozon", "http2-no-cookie-no-redirect", endpoint, Method.Post, null);
     // A possible challenge or access denial ends Ozon diagnostics. Never replay a challenge.
-    if (first == null || IsBlocked(first) || IsUncertainRedirect(first, endpoint)) {
+    if (first == null || IsBlocked(first) || IsUncertainRedirect(first, endpoint) || (int)first.StatusCode == 0) {
         Record(new { target = "Ozon", mode = "cookie-container", skipped = "Initial response is blocked, uncertain or unavailable" });
         Record(new { target = "Ozon", mode = "normal-redirect", skipped = "No confirmed ordinary redirect to follow" });
     } else {
         await Task.Delay(2000, ct);
         var jar = new CookieContainer();
-        var session = await Check("Ozon", "cookie-container", endpoint, Method.Post, jar);
+        var session = await Check("Ozon", "http2-cookie-container", endpoint, Method.Post, jar);
         if (session != null && !IsBlocked(session) && !IsUncertainRedirect(session, endpoint)
             && IsRedirect(session) && Uri.TryCreate(endpoint, Header(session, "Location"), out var next)
             && next != endpoint && next.Scheme == "https" && next.Host == endpoint.Host && next.Port == endpoint.Port) {
             // One ordinary redirect only; never automatically follow an unexamined chain.
             await Task.Delay(2000, ct);
             var nextMethod = (int)session.StatusCode is 301 or 302 or 303 ? Method.Get : Method.Post;
-            await Check("Ozon", "normal-redirect-one-hop", next, nextMethod, jar);
+            await Check("Ozon", "http2-normal-redirect-one-hop", next, nextMethod, jar);
         } else Record(new { target = "Ozon", mode = "normal-redirect", skipped = "No confirmed ordinary redirect to follow" });
     }
-    await Check("Akakce", "product-data", new Uri("https://www.akakce.com/arama/?q=" + Uri.EscapeDataString("Mustela Cold Cream Stick 9.2")), Method.Get, null);
+    await Check("Akakce", "http2-product-data", new Uri("https://www.akakce.com/arama/?q=" + Uri.EscapeDataString("Mustela Cold Cream Stick 9.2")), Method.Get, null);
     var result = new { runId, steps = results };
     Console.WriteLine("PROBE_RESULT " + JsonSerializer.Serialize(result));
     return result;
