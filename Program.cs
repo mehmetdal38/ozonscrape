@@ -85,7 +85,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
                 followRedirects = true, maxRedirects = 1, requestedVersion = request.Version.ToString(), location = SafeLocation(Header(response, "Location"), url),
                 setCookie = Header(response, "Set-Cookie") != null,
                 contentType = response.ContentType, httpVersion = response.Version?.ToString(),
-                cookiesEnabled = jar != null, storedCookieCount = jar?.Count, applicableCookieCount = jar?.GetCookies(url).Count,
+                explicitCookieContainer = jar != null, storedCookieCount = jar?.Count, applicableCookieCount = jar?.GetCookies(url).Count,
                 productCount, sample, parseError, blocked = IsBlocked(response),
                 responseStatus = response.ResponseStatus.ToString(), error = response.ErrorException?.GetType().Name });
             return response;
@@ -94,8 +94,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
             return null;
         }
     }
-    var jar = new CookieContainer();
-    await Check("Ozon", "http2-get-cookie-jar-one-redirect", endpoint, Method.Get, jar);
+    await Check("Ozon", "http2-get-default-cookie-handling-one-redirect", endpoint, Method.Get, null);
     // Single bounded standard redirect diagnostic; no retries, no externally supplied credentials.
     var result = new { runId, steps = results };
     Console.WriteLine("PROBE_RESULT " + JsonSerializer.Serialize(result));
