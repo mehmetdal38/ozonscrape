@@ -69,7 +69,7 @@ static async Task<object> RunProbe(CancellationToken ct) {
                 requestedVersion = request.Version.ToString(), location = SafeLocation(Header(response, "Location"), url),
                 setCookie = Header(response, "Set-Cookie") != null,
                 contentType = response.ContentType, httpVersion = response.Version?.ToString(),
-                cookiesEnabled = jar != null, storedCookieCount = jar?.Count,
+                cookiesEnabled = jar != null, storedCookieCount = jar?.Count, applicableCookieCount = jar?.GetCookies(url).Count,
                 productCount, sample, parseError, blocked = IsBlocked(response),
                 responseStatus = response.ResponseStatus.ToString(), error = response.ErrorException?.GetType().Name });
             return response;
@@ -78,7 +78,8 @@ static async Task<object> RunProbe(CancellationToken ct) {
             return null;
         }
     }
-    await Check("Ozon", "http2-get-category-first-hop", endpoint, Method.Get, null);
+    var jar = new CookieContainer();
+    await Check("Ozon", "http2-get-cookie-jar-first-hop", endpoint, Method.Get, jar);
     // Single first-hop diagnostic; do not replay tokens or follow uncertain redirects.
     var result = new { runId, steps = results };
     Console.WriteLine("PROBE_RESULT " + JsonSerializer.Serialize(result));
