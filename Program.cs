@@ -598,7 +598,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                 if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||prepared==null||prepared.Count==0)
                 {
                     var translated=await Bridge("translate",lease);
-                    queries=(translated["queries"] as JArray??new JArray()).Values<string>().Where(x=>!string.IsNullOrWhiteSpace(x)&&x.Length<=200).Concat(ResearchRules.Queries(p)).Distinct(StringComparer.OrdinalIgnoreCase).Take(3).ToArray();
+                    queries=(translated["queries"] as JArray??new JArray()).Values<string>().Where(x=>!string.IsNullOrWhiteSpace(x)&&x.Length<=200&&!System.Text.RegularExpressions.Regex.IsMatch(x,@"[\u0400-\u052f]")).Distinct(StringComparer.OrdinalIgnoreCase).Take(3).ToArray();
                     if(queries.Length==0)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
                 }
                 else queries=prepared.Values<string>().ToArray()!;
@@ -613,13 +613,13 @@ static async Task RunResearchWorker(CancellationToken ct)
                 Clear(p,"AkakceError","ResearchRetryAt");
                 int index=Math.Clamp(p.Value<int?>("QueryIndex")??0,0,queries.Length-1);
                 var q=queries[index];
-                long searchCooldown=10000;
+                long searchCooldown=60000;
                 using(var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct))
                 {
                     var a=await Read(response,"Akakce");
                     consecutiveMissingLists=0;
                     if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
-                    searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??10,10,86400)*1000);
+                    searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??60,60,86400)*1000);
                     var ai=source.Count>0?await Bridge("match",lease,result:new JObject{{"candidates",new JArray(source.OfType<JObject>().Take(20).Select(x=>new JObject{{"code",x["code"]?.DeepClone()},{"name",x["name"]?.DeepClone()},{"brand",x["brand"]?.DeepClone()},{"url",x["url"]?.DeepClone()},{"price",x["price"]?.DeepClone()}}))}}):new JObject{{"matches",new JArray()}};
                     if(ai["matches"] is not JArray aiMatches)throw new InvalidOperationException("Groq matches missing");
                     JObject? best=null;
@@ -701,7 +701,7 @@ static async Task RunResearchWorker(CancellationToken ct)
             if(missingList && p!=null && lease!=null && p["PreparedQueries"] is JArray alternatives)
             {
                 int failedIndex=p.Value<int?>("QueryIndex")??0;
-                if(failedIndex+1<alternatives.Count && consecutiveMissingLists==1)
+                if(failedIndex+1<alternatives.Count)
                 {
                     var uncertain=p["ResearchUncertainQueries"] as JArray??new JArray();
                     if(!uncertain.Values<int>().Contains(failedIndex))uncertain.Add(failedIndex);
@@ -720,7 +720,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                 }
             }
             // An isolated parser failure is product-specific. Repeated failures keep the full backoff.
-            long globalDelay=missingList&&consecutiveMissingLists==1?Math.Min(delay,60000):delay;
+            long globalDelay=missingList?Math.Min(delay,60000):delay;
             bool blocked=ex is HttpRequestException he&&he.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnavailableForLegalReasons;
             Console.WriteLine("RESEARCH_WORKER_ERROR "+ex.GetType().Name+" "+ex.Message[..Math.Min(ex.Message.Length,220)]);
             if(p!=null&&lease!=null)
@@ -751,7 +751,7 @@ static async Task RunResearchWorker(CancellationToken ct)
 
 static class ResearchRules
 {
-    const string Version="groq-rules-v5";
+    const string Version="groq-rules-v6";
     static readonly (string Key,string Pattern,string Query)[] Series={
         ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
         ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
