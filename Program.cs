@@ -582,63 +582,56 @@ static async Task RunResearchWorker(CancellationToken ct)
                 lease=claim.Value<string>("lease")??throw new InvalidOperationException("Lease missing");
                 p=claim["product"] as JObject??throw new InvalidOperationException("Product missing");
                 var sku=p["Sku"]?.ToString()??"";
-                // A review may supply one alternative search. Identity checks are unchanged.
-                var hint=p.Value<string>("ResearchReviewQuery")?.Trim();
-                var q=!string.IsNullOrWhiteSpace(hint)&&hint.Length<=200&&!hint.Any(char.IsControl)?hint:ResearchRules.Query(p);
-                if(string.IsNullOrWhiteSpace(q)||q.Length>200)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
-                if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||(p["PreparedQueries"] as JArray)?.FirstOrDefault()?.Value<string>()!=q)
+                var queries=ResearchRules.Queries(p);
+                if(queries.Length==0)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
+                var prepared=p["PreparedQueries"] as JArray;
+                if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||prepared==null||!prepared.Values<string>().SequenceEqual(queries))
                 {
                     p["QueryIndex"]=0;
-                    Clear(p,"ResearchCandidates","ResearchBest");
+                    Clear(p,"ResearchCandidates","ResearchBest","ResearchTrace");
                 }
                 p["ResearchEngine"]=ResearchRules.Engine;
-                long searchCooldown=0;
-                p["PreparedQueries"]=new JArray(q);
+                p["PreparedQueries"]=new JArray(queries);
                 p["AkakceStatus"]="Pending";
                 Clear(p,"AkakceError","ResearchRetryAt");
-                int index=p.Value<int?>("QueryIndex")??0;
-                if(index==0)
+                int index=Math.Clamp(p.Value<int?>("QueryIndex")??0,0,queries.Length-1);
+                var q=queries[index];
+                long searchCooldown=10000;
+                using(var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct))
                 {
-                    var cached=p["ResearchCandidates"] as JObject;
-                    if(cached?.Value<string>("query")!=q||cached["items"] is not JArray)
-                    {
-                        using var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct);
-                        var a=await Read(response,"Akakce");
-                        consecutiveMissingLists=0;
-                        if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
-                        var candidates=new JArray();
-                        foreach(var x in source.OfType<JObject>().Take(20))
-                        {
-                            if(string.IsNullOrWhiteSpace(x.Value<string>("name"))||x.Value<decimal?>("price") is not >0||string.IsNullOrWhiteSpace(x["code"]?.ToString()))continue;
-                            candidates.Add(new JObject{
-                                ["code"]=x["code"]?.DeepClone(),["name"]=x.Value<string>("name"),
-                                ["brand"]=x.Value<string>("brand"),["price"]=x.Value<decimal>("price"),
-                                ["url"]=SafeHttps(x["url"],true),["imageUrl"]=SafeHttps(x["imageUrl"])
-                            });
-                        }
-                        p["ResearchCandidates"]=new JObject{{"query",q},{"items",candidates}};
-                        var interval=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??10,10,86400)*1000);
-                        searchCooldown=interval;
-                    }
-                    var c=(JArray)p["ResearchCandidates"]!["items"]!;
+                    var a=await Read(response,"Akakce");
+                    consecutiveMissingLists=0;
+                    if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
+                    searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??10,10,86400)*1000);
                     JObject? best=null;
-                    var trace=new JArray();
-                    foreach(var x in c.OfType<JObject>())
+                    var trace=p["ResearchTrace"]?["matches"] as JArray??new JArray();
+                    trace=(JArray)trace.DeepClone();
+                    var current=new List<JObject>();
+                    foreach(var x in source.OfType<JObject>().Take(20))
                     {
-                        var result=ResearchRules.Match(p,x);
-                        var score=result.Score;
-                        trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"name",x.Value<string>("name")},{"url",x.Value<string>("url")},{"score",score},{"matched",score>=95},{"reason",result.Reason}});
-                        if(score<95)continue;
-                        if(best==null||x.Value<decimal>("price")<best.Value<decimal>("price")||(x.Value<decimal>("price")==best.Value<decimal>("price")&&score>best.Value<double>("score")))
+                        if(string.IsNullOrWhiteSpace(x.Value<string>("name"))||x.Value<decimal?>("price") is not >0||string.IsNullOrWhiteSpace(x["code"]?.ToString()))continue;
+                        var candidate=new JObject{{"code",x["code"]?.DeepClone()},{"name",x.Value<string>("name")},{"brand",x.Value<string>("brand")},{"price",x.Value<decimal>("price")},{"url",SafeHttps(x["url"],true)},{"imageUrl",SafeHttps(x["imageUrl"])}};
+                        var result=ResearchRules.Match(p,candidate);
+                        current.Add(new JObject{{"code",candidate["code"]?.DeepClone()},{"name",candidate.Value<string>("name")},{"url",candidate.Value<string>("url")},{"price",candidate["price"]?.DeepClone()},{"score",result.Score},{"matched",result.Score>=95},{"reason",result.Reason},{"queryIndex",index}});
+                        if(result.Score>=95&&(best==null||candidate.Value<decimal>("price")<best.Value<decimal>("price")))
                         {
-                            best=(JObject)x.DeepClone();
-                            best["score"]=score;best["reason"]=result.Reason;best["query"]=q;
+                            best=candidate;best["score"]=result.Score;best["reason"]=result.Reason;best["query"]=q;
                         }
                     }
-                    p.Remove("ResearchBest");
-                    p["ResearchTrace"]=new JObject{{"query",q},{"candidates",c.Count},{"matches",trace}};
+                    foreach(var item in current.OrderByDescending(x=>x.Value<int>("score")).Take(8))trace.Add(item);
+                    p["ResearchTrace"]=new JObject{{"query",q},{"candidates",source.Count},{"matches",trace}};
+                    p["QueryIndex"]=index+1;
+                    Clear(p,"ResearchCandidates","ResearchBest");
                     if(best!=null)p["ResearchBest"]=best;
-                    p["QueryIndex"]=1;
+                    else if(index+1<queries.Length)
+                    {
+                        // Persist progress and release the lease before the next permitted request.
+                        p["IsMatched"]=false;p["IsAkakceChecked"]=false;
+                        await Bridge("finish",lease,p,new JObject{{"step","alternative"},{"engine",ResearchRules.Engine},{"status","Pending"},{"queries",index+1}},cooldownMs:searchCooldown);
+                        lease=null;
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(searchCooldown,900000)),ct);
+                        continue;
+                    }
                 }
                 // Existing partially processed rows have already tested their first query.
                 // Preserve a valid match found before this migration, without issuing further searches.
@@ -661,7 +654,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                     p["MatchScore"]=hitScore;p["MatchReason"]=hit.Value<string>("reason");
                 }
                 Clear(p,"ResearchCandidates","ResearchBest","ResearchRetryAt","ResearchAttempts","AkakceError");
-                await Bridge("finish",lease,p,new JObject{{"step","matched"},{"engine",ResearchRules.Engine},{"status",p.Value<string>("AkakceStatus")},{"price",p["AkakcePrice"]?.DeepClone()},{"queries",1}},cooldownMs:searchCooldown);
+                await Bridge("finish",lease,p,new JObject{{"step","matched"},{"engine",ResearchRules.Engine},{"status",p.Value<string>("AkakceStatus")},{"price",p["AkakcePrice"]?.DeepClone()},{"queries",p.Value<int?>("QueryIndex")??1}},cooldownMs:searchCooldown);
                 Console.WriteLine("RESEARCH_WORKER_RESULT "+sku+" "+p.Value<string>("AkakceStatus")+" score="+(p["MatchScore"]?.ToString()??"-"));
                 lease=null;
             }
@@ -704,10 +697,14 @@ static async Task RunResearchWorker(CancellationToken ct)
 
 static class ResearchRules
 {
-    const string Version="rules-v2";
+    const string Version="rules-v3";
     static readonly (string Key,string Pattern,string Query)[] Series={
         ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
         ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
+        ("atopicare",@"\batopicare\b","Atopicare"),
+        ("connector",@"\bconnector\b","Connector"),
+        ("connector dino",@"\bdino(?:saur)?\b","Dino"),
+        ("pitt pastel",@"\bpitt\s+pastel\b","Pitt Pastel"),
         ("pitt monochrome",@"\bpitt\s+monochrome\b","Pitt Monochrome"),
         ("castell 9000",@"\b(?:castell\s+)?9000\b","Castell 9000"),
         ("polychromos",@"\bpolychromos\b","Polychromos"),
@@ -742,6 +739,12 @@ static class ResearchRules
         ("scissors",@"ножниц|makas|scissors","makas"),
         ("screwdriver",@"отвертк|отвёртк|tornavida|screwdriver","tornavida"),
         ("socket",@"торцев\w*\s+головк|lokma\s+takimi|socket\s+set","lokma takımı"),
+        ("pastel pencil",@"\bpitt\s+pastel\b|пастельн\w*\s+карандаш","pastel boya kalemi"),
+        ("felt pen",@"фломастер|kece[l]?i\s+kalem|felt\s+tip","keçeli kalem"),
+        ("skin cream",@"крем\b|\bkrem\b|skin\s+cream|moisturizing\s+cream","krem"),
+        ("shower gel",@"гель\s+для\s+душа|dus\s+jeli|shower\s+gel","duş jeli"),
+        ("wet wipes",@"влажн\w*\s+салфет|islak\s+mendil|temizlik\s+mendili|wet\s+wipes","ıslak mendil"),
+        ("soap",@"\bмыло\b|\bsabun\b|\bsoap\b","sabun"),
         ("shampoo",@"шампун|sampuan|shampoo","şampuan"),
         ("toothbrush",@"зубн\w*\s+щетк|dis\s+fircasi|toothbrush","diş fırçası"),
         ("bottle",@"бутылочк|biberon|baby\s+bottle","biberon"),
@@ -752,6 +755,10 @@ static class ResearchRules
         ("wood",@"деревянн\w*|ahsap\s+(?:kutu\w*|kasa\w*)|wooden\s+(?:box|case)","ahşap kutu"),
         ("metal box",@"металлическ\w*\s+(?:кейс|коробк|пенал|футляр)|metal\s+(?:kutu\w*|case|box|kalemlik)|teneke\s+kutu","metal kutu"),
         ("cardboard",@"картонн\w*|karton\s+kutu|cardboard","karton kutu"),
+        ("conditioner",@"кондиционер|sac\s+kremi|hair\s+conditioner","saç kremi"),
+        ("anti dandruff",@"перхот|kepek|anti\s+dandruff","kepeğe karşı"),
+        ("hair loss",@"выпадени\w*\s+волос|sac\s+dokulme|hair\s+loss","saç dökülmesine karşı"),
+        ("volume care",@"дополнительн\w*\s+об[ъь]ем|об[ъь]ем\s+и\s+сил|hacim|volumizing","hacim"),
         ("mini",@"\bmini\b|мини","mini"),
         ("metallic",@"металлик|металлизир|metalik|metallic","metalik"),
         ("black",@"черн(?:ый|ая|ое|ые|ого)\b|\bsiyah\b|\bblack\b(?!\s+edition)","siyah"),
@@ -810,11 +817,39 @@ static class ResearchRules
         string s=Words(text),b=Words(brand);
         if(b.Length>0)s=s.Replace(b," ");
         var known=Series.SelectMany(x=>Words(x.Query).Split(' ')).ToHashSet(StringComparer.Ordinal);
-        return Regex.Matches(s,@"\b[a-z][a-z0-9]{2,}\b").Select(m=>m.Value).Where(x=>!Generic.Contains(x)&&!known.Contains(x)&&!Words(brand).Split(' ').Contains(x)).Distinct().ToArray();
+        return Regex.Matches(s,@"\b[a-z][a-z0-9]{2,}\b").Select(m=>m.Value).Where(x=>!Generic.Contains(x)&&!known.Contains(x)&&!(x=="dinosaur"&&Has(s,@"\bconnector\b"))&&!Words(brand).Split(' ').Contains(x)).Distinct().ToArray();
+    }
+    // Known names aid discovery, never restrict collection. Unknown names may be confirmed
+    // from a structured candidate brand if that brand appears verbatim in both titles.
+    static string BrandFor(JObject p)
+    {
+        var stored=p.Value<string>("Brand")?.Trim();
+        if(!string.IsNullOrWhiteSpace(stored))return stored;
+        var title=p.Value<string>("Name")??"";
+        var names=new[]{"Faber-Castell","Bioxcin","Dalan","Palmolive","Nishman","ExtraHair","Softto Plus","Sleepy","Predox","Bella Veza","MiSQWO","Bosch","Tefal","Korkmaz","Karaca","Paşabahçe","Arko","Eyüp Sabri Tuncer","Farmasi","Otacı","Hobby","Duru","Bingo","Peros","ABC","Uni Baby","Mustela","Sebamed","Nivea","L'Oréal","Garnier","Bioderma","Knipex","Makita","Pilot","Pentel","LEGO"};
+        return names.OrderByDescending(n=>n.Length).FirstOrDefault(n=>ContainsPhrase(title,n))??"";
+    }
+    public static string[] Queries(JObject p)
+    {
+        var raw=p.Value<string>("Name")??"";var brand=BrandFor(p);
+        var q=new List<string>();
+        void Add(string? v){v=v?.Trim();if(!string.IsNullOrWhiteSpace(v)&&v.Length<=200&&!v.Any(char.IsControl)&&!q.Any(x=>Words(x)==Words(v)))q.Add(v);}
+        Add(p.Value<string>("ResearchReviewQuery"));
+        Add(Query(p));
+        var codes=Codes(raw);
+        var catalog=p["ResearchCatalogHint"]?.Value<string>("code");
+        if(!string.IsNullOrWhiteSpace(brand)&&!string.IsNullOrWhiteSpace(catalog)&&Has(catalog,@"^[a-zA-Z0-9-]{5,25}$"))Add(brand+" "+catalog);
+        if(codes.Length>0)Add(string.Join(" ",new[]{brand}.Concat(codes)));
+        var text=Words(raw);
+        var series=Series.Where(x=>x.Key!="creative studio"&&Has(text,x.Pattern)).Select(x=>x.Query);
+        var shortParts=new[]{brand}.Concat(series).Concat(ModelWords(raw,brand).Take(4)).Concat(Qty(raw)).Where(x=>!string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase);
+        var compact=string.Join(" ",shortParts);
+        if(brand.Length>1&&Words(compact)!=Words(brand))Add(compact);
+        return q.Take(3).ToArray();
     }
     public static string Query(JObject p)
     {
-        var raw=p.Value<string>("Name")??"";var brand=p.Value<string>("Brand")??"";
+        var raw=p.Value<string>("Name")??"";var brand=BrandFor(p);
         var text=Words(raw);var pieces=new List<string>();
         void Add(string? s){if(!string.IsNullOrWhiteSpace(s)&&!pieces.Any(x=>Words(x)==Words(s)))pieces.Add(s);}
         Add(brand);
@@ -854,11 +889,13 @@ static class ResearchRules
 
     public static (int Score,string Reason) Match(JObject p,JObject x)
     {
-        var raw=p.Value<string>("Name")??"";var target=x.Value<string>("name")??"";var brand=p.Value<string>("Brand")??"";
+        var raw=p.Value<string>("Name")??"";var target=x.Value<string>("name")??"";var brand=BrandFor(p);
         var link=x.Value<string>("url")??"";var code=x["code"]?.ToString()??"";
         if(!Uri.TryCreate(link,UriKind.Absolute,out var u)||u.Scheme!="https"||(u.Host!="akakce.com"&&u.Host!="www.akakce.com")||string.IsNullOrEmpty(code)||!u.AbsolutePath.EndsWith(","+code+".html",StringComparison.OrdinalIgnoreCase))return (0,"Doğrudan ürün URL / kod eksik");
+        var explicitBrand=x.Value<string>("brand")?.Trim();
+        if(brand.Length<2&&!string.IsNullOrWhiteSpace(explicitBrand)&&ContainsPhrase(raw,explicitBrand))brand=explicitBrand;
         if(brand.Length<2||!ContainsPhrase(target,brand))return (0,"Marka doğrulanamadı");
-        var explicitBrand=x.Value<string>("brand");if(!string.IsNullOrWhiteSpace(explicitBrand)&&Compact(explicitBrand)!=Compact(brand))return (0,"Marka farklı");
+        if(!string.IsNullOrWhiteSpace(explicitBrand)&&Compact(explicitBrand)!=Compact(brand))return (0,"Marka farklı");
         var s=Words(raw);var t=Words(target);
         var a=Tags(raw,Series);var b=Tags(target,Series);
         a.Remove("creative studio");b.Remove("creative studio");
@@ -882,6 +919,9 @@ static class ResearchRules
         var packages=new[]{"wood","metal box","cardboard"};
         if(package!=null&&packages.Contains(package)&&sv.Contains(package)&&!tv.Overlaps(packages))tv.Add(package);
         if(!sv.SetEquals(tv))return (90,"Renk, kutu veya varyant farklı/belirsiz");
+        // A mixed gift set cannot match an individual product even if its volume agrees.
+        bool bundle(string v)=>Has(Norm(v),@"\+|набор|комплект|(?:hediye|bakim)\s+seti|\bbundle\b");
+        if(bundle(raw)&&!bundle(target)&&!(a.Contains("art set")||a.Contains("design set"))&&sq.Count==0&&sc.Length==0)return (90,"Karma paket içeriği doğrulanamadı");
         var sg=Grades(raw);var tg=Grades(target);
         if(sg.Count==0&&evidence?.Value<string>("sourceGrades") is string grades&&grades.Length<=40)
         {
@@ -912,7 +952,12 @@ static class ResearchRules
             ("Faber-Castell","Faber-Castell Soft pastels 48 цветов мини мелки","Faber-Castell Creative Studio Soft Mini 48'li Toz Pastel Boya",true),
             ("Bosch","Комплект распылительных форсунок Bosch, 12000903","Bosch 1600A02Z9F 1/2 Cırcırlı 25 Parça Lokma Takımı",false),
             ("Knipex","Knipex 87 01 250 клещи","Knipex 87 01 250 Pense",true),
-            ("Tefal","Tefal сковорода 28 см","Tefal 28 cm Tava",false)
+            ("Tefal","Tefal сковорода 28 см","Tefal 28 cm Tava",false),
+            ("","Крем для лица и тела Bioxcin Atopicare увлажняющий, для сухой и атопичной кожи, с церамидами, 500 мл","Bioxcin Atopicare Atopiye Eğilimli Ciltler için Besleyici Krem 500 ml",true),
+            ("","Крем Bioxcin Atopicare 500 мл","Bioxcin Atopicare Krem 250 ml",false),
+            ("Faber-Castell","Faber-Castell Фломастеры для рисования набор 20 цветов Connector Dinosaur","Faber-Castell Dino Connector 20'li Keçeli Kalem Seti",true),
+            ("Faber-Castell","Faber-Castell Фломастеры для рисования набор 20 цветов Connector Dinosaur","Faber-Castell Connector Unicorn 20'li Keçeli Kalem Seti",false),
+            ("","Dalan Подарочный Набор Шампунь 450 мл + Кондиционер Уход и Восстановление 450 мл","Dalan Zeytinyağlı Şampuan 450 ml",false)
         };
         int passed=0;
         foreach(var test in samples){
