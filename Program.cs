@@ -37,6 +37,7 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
 }
 MapAkakce(app);
 await app.StartAsync();
+var researchWorker = RunResearchWorker(app.Lifetime.ApplicationStopping);
 if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     await gate.WaitAsync();
     try { await RunProbe(app.Lifetime.ApplicationStopping); }
@@ -48,6 +49,7 @@ if (Environment.GetEnvironmentVariable("PROBE_PROXY_ON_START") == "1") {
     catch (Exception ex) { Console.WriteLine("PROXY_TEST_ERROR " + ex.GetType().Name); }
 }
 await app.WaitForShutdownAsync();
+await researchWorker;
 
 static async Task<object> RunProbe(CancellationToken ct) {
     const string baseUrl = "https://www.ozon.ru";
@@ -423,4 +425,192 @@ static bool AkakceRobotsAllowed(string robots, string path) {
         .Where(r=>System.Text.RegularExpressions.Regex.IsMatch(path,"^"+System.Text.RegularExpressions.Regex.Escape(r.Pattern.TrimEnd('$')).Replace("\\*",".*")+(r.Pattern.EndsWith('$')?"$":"")))
         .OrderByDescending(r=>r.Pattern.Replace("*","").TrimEnd('$').Length).ThenByDescending(r=>r.Allow).ToList();
     return matches.Count==0||matches[0].Allow;
+}
+
+
+static async Task RunResearchWorker(CancellationToken ct)
+{
+    var key=Environment.GetEnvironmentVariable("AKAKCE_SERVICE_KEY");
+    if(string.IsNullOrWhiteSpace(key)||Environment.GetEnvironmentVariable("RESEARCH_WORKER_ENABLED")=="0")return;
+    const string bridgeUrl="https://ozonresearch.space.fast/api/research/worker";
+    var localUrl="http://127.0.0.1:"+(Environment.GetEnvironmentVariable("PORT")??"8080");
+    using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){Timeout=TimeSpan.FromSeconds(40)};
+    client.DefaultRequestHeaders.Add("X-Research-Key",key);
+    static long Now()=>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    static long Backoff(Exception ex)
+    {
+        if(ex.Data["retryMs"] is long retry)return Math.Clamp(retry,10000,86400000);
+        return 900000;
+    }
+    async Task<JObject> Read(HttpResponseMessage response,string stage)
+    {
+        var raw=await response.Content.ReadAsStringAsync(ct);
+        JObject? data=null;
+        try{data=JObject.Parse(raw);}catch(Newtonsoft.Json.JsonException){}
+        if(!response.IsSuccessStatusCode||data==null||data["error"]!=null)
+        {
+            var status=(int)response.StatusCode;
+            var msg=data?.Value<string>("error")??"HTTP "+status;
+            if(msg.Length>200)msg=msg[..200];
+            var ex=new HttpRequestException(stage+": "+msg,null,response.StatusCode);
+            long delay=900000;
+            var after=response.Headers.RetryAfter;
+            if(after?.Delta!=null)delay=(long)Math.Ceiling(after.Delta.Value.TotalMilliseconds);
+            else if(after?.Date!=null)delay=(long)Math.Ceiling((after.Date.Value-DateTimeOffset.UtcNow).TotalMilliseconds);
+            else if(data?["retryMs"]?.Type==JTokenType.Integer)delay=data.Value<long>("retryMs");
+            ex.Data["retryMs"]=Math.Clamp(delay,10000,86400000);
+            throw ex;
+        }
+        return data;
+    }
+    async Task<JObject> Bridge(string op,string? lease=null,JObject? product=null,JObject? result=null,long cooldownMs=0,bool blocked=false)
+    {
+        var payload=new JObject{{"op",op}};
+        if(lease!=null)payload["lease"]=lease;
+        if(product!=null)payload["product"]=product;
+        if(result!=null)payload["result"]=result;
+        if(cooldownMs>0)payload["cooldownMs"]=cooldownMs;
+        if(blocked)payload["blocked"]=true;
+        using var body=new StringContent(payload.ToString(Newtonsoft.Json.Formatting.None),Encoding.UTF8,"application/json");
+        using var response=await client.PostAsync(bridgeUrl,body,ct);
+        return await Read(response,"Spacefast/"+op);
+    }
+    static void Clear(JObject p,params string[] names){foreach(var name in names)p.Remove(name);}
+    static string? SafeHttps(JToken? value,bool product=false)
+    {
+        if(!Uri.TryCreate(value?.ToString(),UriKind.Absolute,out var uri)||uri.Scheme!="https")return null;
+        if(product&&uri.Host!="akakce.com"&&uri.Host!="www.akakce.com")return null;
+        return uri.AbsoluteUri;
+    }
+    Console.WriteLine("RESEARCH_WORKER_STARTED");
+    while(!ct.IsCancellationRequested)
+    {
+        string? lease=null;
+        JObject? p=null;
+        long wait=10000;
+        try
+        {
+            var claim=await Bridge("claim");
+            if(claim.Value<bool?>("paused")==true||claim.Value<bool?>("idle")==true){wait=30000;}
+            else if(claim.Value<bool?>("waiting")==true){wait=Math.Clamp((claim.Value<long?>("next")??Now()+10000)-Now(),10000,60000);}
+            else if(claim.Value<bool?>("busy")==true){wait=10000;}
+            else
+            {
+                lease=claim.Value<string>("lease")??throw new InvalidOperationException("Lease missing");
+                p=claim["product"] as JObject??throw new InvalidOperationException("Product missing");
+                var sku=p["Sku"]?.ToString()??"";
+                var q=(p["PreparedQueries"] as JArray)?.FirstOrDefault()?.Value<string>();
+                if(string.IsNullOrWhiteSpace(q))
+                {
+                    var translation=await Bridge("translate",lease);
+                    q=(translation["data"]?["queries"] as JArray)?.FirstOrDefault()?.Value<string>()?.Trim();
+                    if(string.IsNullOrWhiteSpace(q)||q.Length>200)throw new InvalidOperationException("Invalid first Groq query");
+                    p["QueryIndex"]=0;
+                    Clear(p,"ResearchCandidates","ResearchBest");
+                }
+                p["PreparedQueries"]=new JArray(q);
+                p["AkakceStatus"]="Pending";
+                Clear(p,"AkakceError","ResearchRetryAt");
+                int index=p.Value<int?>("QueryIndex")??0;
+                if(index==0)
+                {
+                    await Bridge("checkpoint",lease,p);
+                    var cached=p["ResearchCandidates"] as JObject;
+                    if(cached?.Value<string>("query")!=q||cached["items"] is not JArray)
+                    {
+                        using var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct);
+                        var a=await Read(response,"Akakce");
+                        if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
+                        var candidates=new JArray();
+                        foreach(var x in source.OfType<JObject>().Take(20))
+                        {
+                            if(string.IsNullOrWhiteSpace(x.Value<string>("name"))||x.Value<decimal?>("price") is not >0||string.IsNullOrWhiteSpace(x["code"]?.ToString()))continue;
+                            candidates.Add(new JObject{
+                                ["code"]=x["code"]?.DeepClone(),["name"]=x.Value<string>("name"),
+                                ["brand"]=x.Value<string>("brand"),["price"]=x.Value<decimal>("price"),
+                                ["url"]=SafeHttps(x["url"],true),["imageUrl"]=SafeHttps(x["imageUrl"])
+                            });
+                        }
+                        p["ResearchCandidates"]=new JObject{{"query",q},{"items",candidates}};
+                        var interval=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??10,10,86400)*1000);
+                        await Bridge("checkpoint",lease,p,cooldownMs:interval);
+                    }
+                    var c=(JArray)p["ResearchCandidates"]!["items"]!;
+                    var responseMatch=await Bridge("match",lease);
+                    if(responseMatch["data"]?["matches"] is not JArray matches)throw new InvalidOperationException("Groq matches missing");
+                    JObject? best=null;
+                    var trace=new JArray();
+                    foreach(var m in matches.OfType<JObject>())
+                    {
+                        var x=c.OfType<JObject>().FirstOrDefault(v=>v["code"]?.ToString()==m["code"]?.ToString());
+                        var score=m.Value<double?>("score")??0;
+                        if(x==null||!double.IsFinite(score)||score<0||score>100)continue;
+                        var reason=m.Value<string>("reason")??"";
+                        if(reason.Length>250)reason=reason[..250];
+                        trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"score",score},{"matched",m.Value<bool?>("matched")==true},{"reason",reason}});
+                        if(m.Value<bool?>("matched")!=true||score<95)continue;
+                        if(best==null||x.Value<decimal>("price")<best.Value<decimal>("price")||(x.Value<decimal>("price")==best.Value<decimal>("price")&&score>best.Value<double>("score")))
+                        {
+                            best=(JObject)x.DeepClone();
+                            best["score"]=score;best["reason"]=reason;best["query"]=q;
+                        }
+                    }
+                    p["ResearchTrace"]=new JObject{{"query",q},{"candidates",c.Count},{"matches",trace}};
+                    if(best!=null)p["ResearchBest"]=best;
+                    p["QueryIndex"]=1;
+                }
+                // Existing partially processed rows have already tested their first query.
+                // Preserve a valid match found before this migration, without issuing further searches.
+                var hit=p["ResearchBest"] as JObject;
+                var hitScore=hit?.Value<double?>("score")??0;
+                bool matched=hit!=null&&hitScore>=95&&hitScore<=100&&hit.Value<decimal?>("price") is >0;
+                p["AkakceStatus"]=matched?"Matched":"NoMatch";
+                p["IsMatched"]=matched;p["IsAkakceChecked"]=true;
+                p["AkakceCheckedAt"]=DateTimeOffset.UtcNow.ToString("o");
+                if(matched)
+                {
+                    p["AkakceProductCode"]=hit!["code"]?.DeepClone();
+                    p["AkakceProductName"]=hit.Value<string>("name");
+                    p["AkakcePrice"]=hit.Value<decimal>("price");
+                    p["AkakceProductUrl"]=SafeHttps(hit["url"],true);
+                    p["AkakceImageUrl"]=SafeHttps(hit["imageUrl"]);
+                    p["AkakceSearchUrl"]="https://www.akakce.com/arama/?q="+Uri.EscapeDataString(q);
+                    p["MatchScore"]=hitScore;p["MatchReason"]=hit.Value<string>("reason");
+                }
+                Clear(p,"ResearchCandidates","ResearchBest","ResearchRetryAt","ResearchAttempts","AkakceError");
+                await Bridge("finish",lease,p,new JObject{{"step","matched"},{"status",p.Value<string>("AkakceStatus")},{"price",p["AkakcePrice"]?.DeepClone()},{"queries",1}});
+                Console.WriteLine("RESEARCH_WORKER_RESULT "+sku+" "+p.Value<string>("AkakceStatus")+" score="+(p["MatchScore"]?.ToString()??"-"));
+                lease=null;
+            }
+        }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
+        catch(Exception ex)
+        {
+            var delay=Backoff(ex);
+            bool blocked=ex is HttpRequestException he&&he.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnavailableForLegalReasons;
+            Console.WriteLine("RESEARCH_WORKER_ERROR "+ex.GetType().Name+" "+ex.Message[..Math.Min(ex.Message.Length,220)]);
+            if(p!=null&&lease!=null)
+            {
+                try
+                {
+                    p["AkakceStatus"]="Error";
+                    p["AkakceError"]=ex.Message[..Math.Min(ex.Message.Length,300)];
+                    p["ResearchAttempts"]=(p.Value<int?>("ResearchAttempts")??0)+1;
+                    p["ResearchRetryAt"]=Now()+delay;
+                    await Bridge("finish",lease,p,new JObject{{"error",p["AkakceError"]?.DeepClone()},{"blocked",blocked},{"retryAt",p["ResearchRetryAt"]?.DeepClone()}},delay,blocked);
+                    lease=null;
+                }
+                catch(Exception e){Console.WriteLine("RESEARCH_WORKER_SAVE_ERROR "+e.GetType().Name);}
+            }
+            wait=Math.Min(delay,60000);
+        }
+        finally
+        {
+            if(lease!=null&&!ct.IsCancellationRequested)
+            {
+                try{await Bridge("release",lease);}catch(Exception e){Console.WriteLine("RESEARCH_WORKER_RELEASE_ERROR "+e.GetType().Name);}
+            }
+        }
+        try{await Task.Delay(TimeSpan.FromMilliseconds(wait),ct);}catch(OperationCanceledException){break;}
+    }
 }
