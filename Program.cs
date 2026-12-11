@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using HtmlAgilityPack;
 using Newtonsoft.Json.Linq;
 using RestSharp;
@@ -515,7 +516,8 @@ static async Task RunResearchWorker(CancellationToken ct)
         return uri.AbsoluteUri;
     }
     int consecutiveMissingLists=0;
-    Console.WriteLine("RESEARCH_WORKER_STARTED");
+    ResearchRules.SelfTest();
+    Console.WriteLine("RESEARCH_WORKER_STARTED rules-v1");
     while(!ct.IsCancellationRequested)
     {
         string? lease=null;
@@ -525,29 +527,28 @@ static async Task RunResearchWorker(CancellationToken ct)
         {
             var claim=await Bridge("claim");
             if(claim.Value<bool?>("paused")==true||claim.Value<bool?>("idle")==true){wait=30000;}
-            else if(claim.Value<bool?>("waiting")==true){wait=Math.Clamp((claim.Value<long?>("next")??Now()+10000)-Now(),10000,60000);}
+            else if(claim.Value<bool?>("waiting")==true){wait=Math.Clamp((claim.Value<long?>("next")??Now()+10000)-Now(),10000,900000);}
             else if(claim.Value<bool?>("busy")==true){wait=10000;}
             else
             {
                 lease=claim.Value<string>("lease")??throw new InvalidOperationException("Lease missing");
                 p=claim["product"] as JObject??throw new InvalidOperationException("Product missing");
                 var sku=p["Sku"]?.ToString()??"";
-                var q=(p["PreparedQueries"] as JArray)?.FirstOrDefault()?.Value<string>();
-                if(string.IsNullOrWhiteSpace(q))
+                var q=ResearchRules.Query(p);
+                if(string.IsNullOrWhiteSpace(q)||q.Length>200)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
+                if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||(p["PreparedQueries"] as JArray)?.FirstOrDefault()?.Value<string>()!=q)
                 {
-                    var translation=await Bridge("translate",lease);
-                    q=(translation["data"]?["queries"] as JArray)?.FirstOrDefault()?.Value<string>()?.Trim();
-                    if(string.IsNullOrWhiteSpace(q)||q.Length>200)throw new InvalidOperationException("Invalid first Groq query");
                     p["QueryIndex"]=0;
                     Clear(p,"ResearchCandidates","ResearchBest");
                 }
+                p["ResearchEngine"]=ResearchRules.Engine;
+                long searchCooldown=0;
                 p["PreparedQueries"]=new JArray(q);
                 p["AkakceStatus"]="Pending";
                 Clear(p,"AkakceError","ResearchRetryAt");
                 int index=p.Value<int?>("QueryIndex")??0;
                 if(index==0)
                 {
-                    await Bridge("checkpoint",lease,p);
                     var cached=p["ResearchCandidates"] as JObject;
                     if(cached?.Value<string>("query")!=q||cached["items"] is not JArray)
                     {
@@ -567,30 +568,24 @@ static async Task RunResearchWorker(CancellationToken ct)
                         }
                         p["ResearchCandidates"]=new JObject{{"query",q},{"items",candidates}};
                         var interval=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??10,10,86400)*1000);
-                        await Bridge("checkpoint",lease,p,cooldownMs:interval);
+                        searchCooldown=interval;
                     }
                     var c=(JArray)p["ResearchCandidates"]!["items"]!;
-                    var responseMatch=await Bridge("match",lease);
-                    if(responseMatch["data"]?["matches"] is not JArray matches)throw new InvalidOperationException("Groq matches missing");
                     JObject? best=null;
                     var trace=new JArray();
-                    foreach(var m in matches.OfType<JObject>())
+                    foreach(var x in c.OfType<JObject>())
                     {
-                        var x=c.OfType<JObject>().FirstOrDefault(v=>v["code"]?.ToString()==m["code"]?.ToString());
-                        var score=m.Value<double?>("score")??0;
-                        if(x==null||!double.IsFinite(score)||score<0||score>100)continue;
-                        var reason=m.Value<string>("reason")??"";
-                        if(reason.Length>250)reason=reason[..250];
-                        trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"score",score},{"matched",m.Value<bool?>("matched")==true},{"reason",reason}});
-                        if(m.Value<bool?>("matched")!=true||score<95)continue;
-                        var direct=SafeHttps(x["url"],true);
-                        if(direct==null||!Uri.TryCreate(direct,UriKind.Absolute,out var directUri)||!directUri.AbsolutePath.EndsWith(","+x["code"]?.ToString()+".html",StringComparison.OrdinalIgnoreCase))continue;
+                        var result=ResearchRules.Match(p,x);
+                        var score=result.Score;
+                        trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"score",score},{"matched",score>=95},{"reason",result.Reason}});
+                        if(score<95)continue;
                         if(best==null||x.Value<decimal>("price")<best.Value<decimal>("price")||(x.Value<decimal>("price")==best.Value<decimal>("price")&&score>best.Value<double>("score")))
                         {
                             best=(JObject)x.DeepClone();
-                            best["score"]=score;best["reason"]=reason;best["query"]=q;
+                            best["score"]=score;best["reason"]=result.Reason;best["query"]=q;
                         }
                     }
+                    p.Remove("ResearchBest");
                     p["ResearchTrace"]=new JObject{{"query",q},{"candidates",c.Count},{"matches",trace}};
                     if(best!=null)p["ResearchBest"]=best;
                     p["QueryIndex"]=1;
@@ -604,6 +599,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                 p["AkakceStatus"]=matched?"Matched":"NoMatch";
                 p["IsMatched"]=matched;p["IsAkakceChecked"]=true;
                 p["AkakceCheckedAt"]=DateTimeOffset.UtcNow.ToString("o");
+                Clear(p,"AkakceProductCode","AkakceProductName","AkakcePrice","AkakceProductUrl","AkakceImageUrl","AkakceSearchUrl","MatchScore","MatchReason");
                 if(matched)
                 {
                     p["AkakceProductCode"]=hit!["code"]?.DeepClone();
@@ -615,7 +611,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                     p["MatchScore"]=hitScore;p["MatchReason"]=hit.Value<string>("reason");
                 }
                 Clear(p,"ResearchCandidates","ResearchBest","ResearchRetryAt","ResearchAttempts","AkakceError");
-                await Bridge("finish",lease,p,new JObject{{"step","matched"},{"status",p.Value<string>("AkakceStatus")},{"price",p["AkakcePrice"]?.DeepClone()},{"queries",1}});
+                await Bridge("finish",lease,p,new JObject{{"step","matched"},{"engine",ResearchRules.Engine},{"status",p.Value<string>("AkakceStatus")},{"price",p["AkakcePrice"]?.DeepClone()},{"queries",1}},cooldownMs:searchCooldown);
                 Console.WriteLine("RESEARCH_WORKER_RESULT "+sku+" "+p.Value<string>("AkakceStatus")+" score="+(p["MatchScore"]?.ToString()??"-"));
                 lease=null;
             }
@@ -643,7 +639,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                 }
                 catch(Exception e){Console.WriteLine("RESEARCH_WORKER_SAVE_ERROR "+e.GetType().Name);}
             }
-            wait=Math.Min(globalDelay,60000);
+            wait=Math.Min(globalDelay,900000);
         }
         finally
         {
@@ -654,4 +650,190 @@ static async Task RunResearchWorker(CancellationToken ct)
         }
         try{await Task.Delay(TimeSpan.FromMilliseconds(wait),ct);}catch(OperationCanceledException){break;}
     }
+}
+
+static class ResearchRules
+{
+    const string Version="rules-v1";
+    static readonly (string Key,string Pattern,string Query)[] Series={
+        ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
+        ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
+        ("pitt monochrome",@"\bpitt\s+monochrome\b","Pitt Monochrome"),
+        ("castell 9000",@"\b(?:castell\s+)?9000\b","Castell 9000"),
+        ("polychromos",@"\bpolychromos\b","Polychromos"),
+        ("goldfaber aqua",@"\bgoldfaber\s+aqua\b","Goldfaber Aqua"),
+        ("goldfaber",@"\bgoldfaber\b(?!\s+aqua\b)","Goldfaber"),
+        ("albrecht durer",@"\balbrecht\s+durer\b","Albrecht Dürer"),
+        ("art set",@"\bart\s+set\b","Art Set"),
+        ("design set",@"\bdesign\s+set\b","Design Set"),
+        ("black edition",@"\bblack\s+edition\b","Black Edition"),
+        ("ecco pigment",@"\becco\s+pigment\b","Ecco Pigment"),
+        ("hexo",@"\bhexo\b","Hexo"),
+        ("castle",@"\bcastle\b|\bзамок\b|\bkale\b","Castle"),
+        ("grip",@"\bgrip\b","Grip"),
+        ("soft pastel",@"\bsoft\s+pastels?\b|\bsoft\s+mini\b|\btoz\s+pastel\b|сух(?:ая|ие|ой)\s+.*пастел|пастел\w*\s+сух","Soft pastel"),
+        ("oil pastel",@"\boil\s+pastels?\b|\byagli\s+pastel\b|маслян\w*|масля\w*","yağlı pastel"),
+        ("creative studio",@"\bcreative\s+studio\b","Creative Studio")
+    };
+    static readonly (string Key,string Pattern,string Query)[] Types={
+        ("oil pastel",@"\boil\s+pastels?\b|\byagli\s+pastel\b|масля\w*","yağlı pastel"),
+        ("soft pastel",@"\bsoft\s+pastels?\b|\bsoft\s+mini\b|\btoz\s+pastel\b|сух\w*\s+.*пастел|пастел\w*\s+сух","toz pastel"),
+        ("watercolor pencil",@"акварельн\w*|sulu\s+boya\s+kalem|suluboya\s+kalem|goldfaber\s+aqua|albrecht\s+durer","suluboya kalemi"),
+        ("colored pencil",@"цветн\w*\s+.*карандаш|карандаш\w*\s+цветн|polychromos|kuru\s+boya|renkli\s+kalem|colored\s+pencil","kuru boya"),
+        ("graphite pencil",@"чернографит|графит\w*|graphite|kursun\s+kalem|castell\s+9000|\b9000\b","kurşun kalem"),
+        ("art set",@"набор\s+.*графическ|художественн\w*\s+набор|pitt\s+monochrome|cizim\s+seti|cizim\s+takimi","çizim seti"),
+        ("fountain pen",@"перьев\w*\s+ручк|dolma\s+kalem|fountain\s+pen","dolma kalem"),
+        ("ballpoint",@"шариков\w*\s+ручк|tukenmez\s+kalem|ballpoint","tükenmez kalem"),
+        ("mechanical pencil",@"механическ\w*\s+карандаш|versatil|mekanik\s+kalem|mechanical\s+pencil","versatil kalem"),
+        ("nozzle",@"форсунк|распылитель|nozul|puskurtme|nozzle","püskürtme nozulu"),
+        ("pliers",@"плоскогубц|пассатиж|клещи|pense|kargaburun|pliers","pense"),
+        ("pan",@"сковород|tava|frying\s+pan","tava"),
+        ("pot",@"кастрюл|tencere|saucepan","tencere"),
+        ("scissors",@"ножниц|makas|scissors","makas"),
+        ("screwdriver",@"отвертк|отвёртк|tornavida|screwdriver","tornavida"),
+        ("socket",@"торцев\w*\s+головк|lokma\s+takimi|socket\s+set","lokma takımı"),
+        ("shampoo",@"шампун|sampuan|shampoo","şampuan"),
+        ("toothbrush",@"зубн\w*\s+щетк|dis\s+fircasi|toothbrush","diş fırçası"),
+        ("bottle",@"бутылочк|biberon|baby\s+bottle","biberon"),
+        ("puzzle",@"пазл|puzzle","puzzle"),
+        ("notebook",@"блокнот|тетрад|defter|notebook","defter")
+    };
+    static readonly (string Key,string Pattern,string Query)[] Variants={
+        ("wood",@"деревянн\w*|ahsap\s+(?:kutu\w*|kasa\w*)|wooden\s+(?:box|case)","ahşap kutu"),
+        ("metal box",@"металлическ\w*\s+(?:кейс|коробк|пенал|футляр)|metal\s+(?:kutu\w*|case|box|kalemlik)|teneke\s+kutu","metal kutu"),
+        ("cardboard",@"картонн\w*|karton\s+kutu|cardboard","karton kutu"),
+        ("mini",@"\bmini\b|мини","mini"),
+        ("metallic",@"металлик|металлизир|metalik|metallic","metalik"),
+        ("black",@"черн(?:ый|ая|ое|ые|ого)\b|\bsiyah\b|\bblack\b(?!\s+edition)","siyah"),
+        ("red",@"красн(?:ый|ая|ое|ые|ого)\b|\bkirmizi\b|\bred\b","kırmızı"),
+        ("blue",@"син(?:ий|яя|ее|ие|его)\b|\bmavi\b|\bblue\b","mavi"),
+        ("green",@"зелен(?:ый|ая|ое|ые|ого)\b|\byesil\b|\bgreen\b","yeşil"),
+        ("white",@"бел(?:ый|ая|ое|ые|ого)\b|\bbeyaz\b|\bwhite\b","beyaz")
+    };
+    static readonly HashSet<string> Generic=new(StringComparer.Ordinal){"set","kit","professional","pro","classic","original","new","art","design","pencil","pencils","color","colors","colour","colours","pack","piece","pieces","pcs","creative","studio","soft","mini","oil","pastel","pastels","metal","box","wooden","case","black","white","red","green","blue","fountain","ballpoint","mechanical","watercolor","watercolour","turkey","made","in","and","with","for","the","x","mm","cm","ml","gr","kg","l","g","b","h","hb","f"};
+    static string Norm(string? s)
+    {
+        var b=new StringBuilder();
+        foreach(char c in (s??"").ToLowerInvariant().Replace('ı','i').Normalize(NormalizationForm.FormD))
+            if(System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c)!=System.Globalization.UnicodeCategory.NonSpacingMark)b.Append(c);
+        var v=b.ToString().Normalize(NormalizationForm.FormC).Replace('’','\'').Replace('×','x');
+        v=Regex.Replace(v,@"(?<=\d),(?=\d)",".");
+        return Regex.Replace(v,@"[\u2010-\u2015\u2212]", "-").Trim();
+    }
+    static string Words(string? s)=>Regex.Replace(Norm(s),@"[^\p{L}\p{N}]+"," ").Trim();
+    static string Compact(string? s)=>Regex.Replace(Words(s),@"\s+","");
+    static bool Has(string s,string pattern)=>Regex.IsMatch(s,pattern,RegexOptions.CultureInvariant);
+    static bool ContainsPhrase(string text,string phrase)=>(" "+Words(text)+" ").Contains(" "+Words(phrase)+" ",StringComparison.Ordinal);
+    static HashSet<string> Tags(string text,(string Key,string Pattern,string Query)[] table)=>table.Where(x=>Has(Words(text),x.Pattern)).Select(x=>x.Key).ToHashSet(StringComparer.Ordinal);
+    static string? Type(string text)=>Types.FirstOrDefault(x=>Has(Words(text),x.Pattern)).Key;
+    static HashSet<string> Qty(string text)
+    {
+        var a=new HashSet<string>(StringComparer.Ordinal);
+        foreach(Match m in Regex.Matches(Norm(text),@"(?<![\p{L}\p{N}])(\d+)\s*(?:[' ]?(?:li|lu|lik|luk)\b|adet\b|parca\b|renk(?:li)?\b|kalem(?:ler)?\b|цвет(?:ов|а)?\b|карандаш(?:ей|а)?\b|предмет(?:ов|а)?\b|шт\b|штук(?:и|а)?\b|pcs\b|pieces?\b|colou?rs?\b)"))
+            a.Add(m.Groups[1].Value);
+        return a;
+    }
+    static HashSet<string> Measurements(string text)
+    {
+        var a=new HashSet<string>(StringComparer.Ordinal);
+        foreach(Match m in Regex.Matches(Norm(text),@"(?<![\p{L}\p{N}])(\d+(?:\.\d+)?)\s*(мм|см|мл|кг|mm|cm|ml|kg|gr|г|g|л|l)(?![\p{L}])")){
+            if(!decimal.TryParse(m.Groups[1].Value,System.Globalization.NumberStyles.Number,System.Globalization.CultureInfo.InvariantCulture,out var n))continue;
+            var u=m.Groups[2].Value;
+            var (unit,factor)=u switch{"см" or "cm"=>("mm",10m),"мм" or "mm"=>("mm",1m),"мл" or "ml"=>("ml",1m),"л" or "l"=>("ml",1000m),"кг" or "kg"=>("g",1000m),_=>("g",1m)};
+            a.Add(unit+":"+(n*factor).ToString("G29",System.Globalization.CultureInfo.InvariantCulture));
+        }
+        return a;
+    }
+    static HashSet<string> Grades(string text)=>Regex.Matches(Norm(text),@"(?<![a-z0-9])(?:[2-9][bh]|hb|[bhf])(?![a-z0-9])").Select(m=>m.Value).ToHashSet(StringComparer.Ordinal);
+    static string[] Codes(string text)
+    {
+        var s=Norm(text);
+        var a=Regex.Matches(s,@"(?<![a-z0-9])(?:\d{6,14}|[a-z]{1,6}[- ]?\d{3,}[a-z0-9-]*|\d{2}\s+\d{2}\s+\d{3})(?![a-z0-9])").Select(m=>Compact(m.Value)).Distinct().ToArray();
+        return a;
+    }
+    static string[] ModelWords(string text,string brand)
+    {
+        string s=Words(text),b=Words(brand);
+        if(b.Length>0)s=s.Replace(b," ");
+        var known=Series.SelectMany(x=>Words(x.Query).Split(' ')).ToHashSet(StringComparer.Ordinal);
+        return Regex.Matches(s,@"\b[a-z][a-z0-9]{2,}\b").Select(m=>m.Value).Where(x=>!Generic.Contains(x)&&!known.Contains(x)&&!Words(brand).Split(' ').Contains(x)).Distinct().ToArray();
+    }
+    public static string Query(JObject p)
+    {
+        var raw=p.Value<string>("Name")??"",brand=p.Value<string>("Brand")??"";
+        var text=Words(raw);var pieces=new List<string>();
+        void Add(string? s){if(!string.IsNullOrWhiteSpace(s)&&!pieces.Any(x=>Words(x)==Words(s)))pieces.Add(s);}
+        Add(brand);
+        foreach(var x in Series)if(x.Key!="creative studio"&&Has(text,x.Pattern))Add(x.Query);
+        foreach(var code in Codes(raw))Add(code);
+        foreach(var w in ModelWords(raw,brand).Take(6))Add(w);
+        var type=Types.FirstOrDefault(x=>Has(text,x.Pattern));Add(type.Query);
+        foreach(var q in Qty(raw))Add(q+" adet");
+        foreach(Match m in Regex.Matches(Norm(raw),@"(?<![\p{L}\p{N}])\d+(?:\.\d+)?\s*(мм|см|мл|кг|mm|cm|ml|kg|gr|г|g|л|l)(?![\p{L}])"))Add(m.Value.Replace("мм"," mm").Replace("см"," cm").Replace("мл"," ml").Replace("кг"," kg").Replace("г"," g").Replace("л"," l"));
+        foreach(var x in Variants)if(Has(text,x.Pattern))Add(x.Query);
+        foreach(var x in Grades(raw))Add(x);
+        if(pieces.Count<=1)Add(string.Join(" ",Regex.Matches(raw,@"[A-Za-z0-9][A-Za-z0-9\-]*").Select(m=>m.Value).Take(8)));
+        var qstr=string.Join(" ",pieces);return qstr.Length<=200?qstr:qstr[..200].Trim();
+    }
+    public static (int Score,string Reason) Match(JObject p,JObject x)
+    {
+        var raw=p.Value<string>("Name")??"",target=x.Value<string>("name")??"",brand=p.Value<string>("Brand")??"";
+        var link=x.Value<string>("url")??"",code=x["code"]?.ToString()??"";
+        if(!Uri.TryCreate(link,UriKind.Absolute,out var u)||u.Scheme!="https"||(u.Host!="akakce.com"&&u.Host!="www.akakce.com")||string.IsNullOrEmpty(code)||!u.AbsolutePath.EndsWith(","+code+".html",StringComparison.OrdinalIgnoreCase))return (0,"Doğrudan ürün URL / kod eksik");
+        if(brand.Length<2||!ContainsPhrase(target,brand))return (0,"Marka doğrulanamadı");
+        var explicitBrand=x.Value<string>("brand");if(!string.IsNullOrWhiteSpace(explicitBrand)&&Compact(explicitBrand)!=Compact(brand))return (0,"Marka farklı");
+        var s=Words(raw);var t=Words(target);
+        var a=Tags(raw,Series);var b=Tags(target,Series);
+        a.Remove("creative studio");b.Remove("creative studio");
+        if(!a.SetEquals(b))return (20,"Seri veya model varyantı farklı/eksik");
+        var sc=Codes(raw);var tc=Compact(target);
+        if(sc.Any(c=>!tc.Contains(c,StringComparison.Ordinal)))return (20,"Üretici kodu farklı/eksik");
+        var mw=ModelWords(raw,brand);
+        if(mw.Any(w=>!ContainsPhrase(target,w)))return (20,"Latin model/seri adı eksik");
+        var st=Type(raw);var tt=Type(target);
+        if(st!=null&&st!=tt)return (55,"Ürün türü farklı/belirsiz");
+        if(st==null&&sc.Length==0)return (55,"Ürün türü ve kesin üretici kodu yok");
+        var sq=Qty(raw);var tq=Qty(target);
+        if(!sq.SetEquals(tq))return (70,"Adet/renk sayısı farklı veya eksik");
+        var sm=Measurements(raw);var tm=Measurements(target);
+        if(!sm.SetEquals(tm))return (70,"Ölçü veya hacim farklı/belirsiz");
+        var sv=Tags(raw,Variants);var tv=Tags(target,Variants);
+        var urlTags=Tags(Uri.UnescapeDataString(u.AbsolutePath).Replace('-',' '),Variants);
+        foreach(var key in new[]{"wood","metal box","cardboard"})if(urlTags.Contains(key))tv.Add(key);
+        if(!sv.SetEquals(tv))return (90,"Renk, kutu veya varyant farklı/belirsiz");
+        if(!Grades(raw).SetEquals(Grades(target)))return (90,"Kalem derecesi farklı/belirsiz");
+        // A model code or recognized family + explicit count/measure is necessary.
+        if(sc.Length==0&&(a.Count==0||sq.Count==0&&sm.Count==0))return (90,"Kesin model ve paket kanıtı yetersiz");
+        // Multiple source series and sets are never inferred from only a partial family.
+        if(Has(s,@"\bнабор\b|\bкомплект\b|\bset\b")&&sq.Count==0&&sc.Length==0)return (90,"Set içeriği belirsiz");
+        return (100,"Kurallar: marka, model, tür, miktar, varyant ve ürün URL kodu uyumlu");
+    }
+    public static void SelfTest()
+    {
+        var samples=new (string Brand,string Source,string Candidate,bool Expected)[]{
+            ("Faber-Castell","Faber-Castell Polychromos 24 цвета","Faber-Castell Polychromos 24'lü Kuru Boya Seti",true),
+            ("Faber-Castell","Faber-Castell Polychromos 24 цвета","Faber-Castell Polychromos 12'li Kuru Boya Seti",false),
+            ("Faber-Castell","Faber-Castell Castell 9000 Art Set 12 карандашей","Faber Castell Uzay Macerası 2B Kurşun Kalem 12 Adet",false),
+            ("Faber-Castell","Faber-Castell Castell 9000 Art Set 12 карандашей","Faber Castell 9000 Art Set 12'li Kurşun Kalem",true),
+            ("Faber-Castell","Faber-Castell Castell 9000 Design Set 12 карандашей","Faber Castell 9000 Art Set 12'li Kurşun Kalem",false),
+            ("Faber-Castell","Faber-Castell Pitt Graphite Matt и Castell 9000","Faber-Castell Pitt Graphite Matt 6'lı Set",false),
+            ("Faber-Castell","Faber-Castell Pitt Graphite Matt","Faber-Castell Pitt Graphite Matt 6'lı Set",false),
+            ("Faber-Castell","Faber-Castell Polychromos 120 цветов деревянный кейс","Faber-Castell Polychromos Ahşap Kutulu 120'li Kuru Boya Seti",true),
+            ("Faber-Castell","Faber-Castell Polychromos 120 цветов металлический кейс","Faber-Castell Polychromos Ahşap Kutulu 120'li Kuru Boya Seti",false),
+            ("Faber-Castell","Faber-Castell Soft pastels 48 цветов мини мелки","Faber-Castell Creative Studio Soft Mini 48'li Toz Pastel Boya",true),
+            ("Bosch","Комплект распылительных форсунок Bosch, 12000903","Bosch 1600A02Z9F 1/2 Cırcırlı 25 Parça Lokma Takımı",false),
+            ("Knipex","Knipex 87 01 250 клещи","Knipex 87 01 250 Pense",true),
+            ("Tefal","Tefal сковорода 28 см","Tefal 28 cm Tava",false)
+        };
+        int passed=0;
+        foreach(var test in samples){
+            var p=new JObject{{"Name",test.Source},{"Brand",test.Brand}};
+            var x=new JObject{{"name",test.Candidate},{"code",123},{"url","https://www.akakce.com/test/en-ucuz-test-fiyati,123.html"}};
+            var result=Match(p,x);if((result.Score>=95)==test.Expected)passed++;
+            else Console.WriteLine("RULE_SELF_TEST_FAILED "+test.Source+" => "+result.Reason);
+        }
+        Console.WriteLine("RULE_SELF_TEST "+passed+"/"+samples.Length);
+        if(passed!=samples.Length)throw new InvalidOperationException("Product rule self-tests failed");
+    }
+    public static string Engine=>Version;
 }
