@@ -39,6 +39,7 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
 MapAkakce(app);
 await app.StartAsync();
 var researchWorker = RunResearchWorker(app.Lifetime.ApplicationStopping);
+var collectionWorker = RunCollectionWorker(app.Lifetime.ApplicationStopping);
 if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     await gate.WaitAsync();
     try { await RunProbe(app.Lifetime.ApplicationStopping); }
@@ -50,7 +51,7 @@ if (Environment.GetEnvironmentVariable("PROBE_PROXY_ON_START") == "1") {
     catch (Exception ex) { Console.WriteLine("PROXY_TEST_ERROR " + ex.GetType().Name); }
 }
 await app.WaitForShutdownAsync();
-await researchWorker;
+await Task.WhenAll(researchWorker, collectionWorker);
 
 static async Task<object> RunProbe(CancellationToken ct) {
     const string baseUrl = "https://www.ozon.ru";
@@ -458,6 +459,53 @@ static bool AkakceRobotsAllowed(string robots, string path) {
     return matches.Count==0||matches[0].Allow;
 }
 
+
+static async Task RunCollectionWorker(CancellationToken ct)
+{
+    var key=Environment.GetEnvironmentVariable("AKAKCE_SERVICE_KEY");
+    if(string.IsNullOrWhiteSpace(key))return;
+    using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){Timeout=TimeSpan.FromSeconds(100)};
+    client.DefaultRequestHeaders.Add("X-Research-Key",key);
+    client.DefaultRequestHeaders.Add("X-Collection-Worker","1");
+    const string url="https://ozonresearch.space.fast/api/research/worker";
+    Console.WriteLine("COLLECTION_WORKER_STARTED interval=60s");
+    while(!ct.IsCancellationRequested)
+    {
+        var started=DateTimeOffset.UtcNow;
+        long wait=60000;
+        try
+        {
+            using var body=new StringContent("{}",Encoding.UTF8,"application/json");
+            using var r=await client.PostAsync(url,body,ct);
+            if(!r.IsSuccessStatusCode)
+            {
+                wait=900000;
+                var retry=r.Headers.RetryAfter;
+                if(retry?.Delta!=null)wait=Math.Max(wait,(long)retry.Delta.Value.TotalMilliseconds);
+                else if(retry?.Date!=null)wait=Math.Max(wait,(long)(retry.Date.Value-DateTimeOffset.UtcNow).TotalMilliseconds);
+                Console.WriteLine("COLLECTION_WORKER_HTTP "+(int)r.StatusCode);
+            }
+            else
+            {
+                var result=JObject.Parse(await r.Content.ReadAsStringAsync(ct));
+                if(result.Value<bool?>("paused")==true||result.Value<bool?>("done")==true||result.Value<bool?>("creditsExhausted")==true)wait=300000;
+                else if(result.Value<bool?>("waiting")==true)
+                    wait=Math.Max(60000,(result.Value<long?>("next")??0)-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                else if(result["error"]!=null)
+                {
+                    wait=Math.Max(60000,result.Value<long?>("retryMs")??900000);
+                    Console.WriteLine("COLLECTION_WORKER_ERROR "+result.Value<string>("error"));
+                }
+                else if(result.Value<int?>("http")==200)
+                    Console.WriteLine("COLLECTION_WORKER_RESULT brand="+result.Value<string>("brand")+" page="+result.Value<int?>("page")+" added="+result.Value<int?>("added")+" credits="+result.Value<string>("remainingCredits"));
+            }
+        }
+        catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
+        catch(Exception ex){wait=900000;Console.WriteLine("COLLECTION_WORKER_ERROR "+ex.GetType().Name);}
+        var elapsed=(long)(DateTimeOffset.UtcNow-started).TotalMilliseconds;
+        try{await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(wait-elapsed,1000,86400000)),ct);}catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
+    }
+}
 
 static async Task RunResearchWorker(CancellationToken ct)
 {
