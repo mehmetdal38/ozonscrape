@@ -370,6 +370,7 @@ static void MapAkakce(WebApplication app) {
                     ctx.Response.Headers["Retry-After"] = Math.Ceiling(Math.Max(Math.Max(60,intervalSeconds),delay.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 } else if (status is 401 or 403 or 451 || status is >=300 and <400) {
                     nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
+                    ctx.Response.Headers["Retry-After"] = "86400";
                 }
                 return Results.Json(new { error = "Akakce HTTP " + status }, statusCode: status is >=400 and <=599 ? status : 503);
             }
