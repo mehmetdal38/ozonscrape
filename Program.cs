@@ -599,7 +599,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                 if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||prepared==null||!prepared.Values<string>().SequenceEqual(queries))
                 {
                     p["QueryIndex"]=0;
-                    Clear(p,"ResearchCandidates","ResearchBest","ResearchTrace");
+                    Clear(p,"ResearchCandidates","ResearchBest","ResearchTrace","ResearchUncertainQueries");
                 }
                 p["ResearchEngine"]=ResearchRules.Engine;
                 p["PreparedQueries"]=new JArray(queries);
@@ -650,6 +650,13 @@ static async Task RunResearchWorker(CancellationToken ct)
                 var hitScore=hit?.Value<double?>("score")??0;
                 var hitUrl=SafeHttps(hit?["url"],true);
                 bool matched=hit!=null&&hitScore>=95&&hitScore<=100&&hit.Value<decimal?>("price") is >0&&hitUrl!=null&&Uri.TryCreate(hitUrl,UriKind.Absolute,out var hitUri)&&hitUri.AbsolutePath.EndsWith(","+hit["code"]?.ToString()+".html",StringComparison.OrdinalIgnoreCase);
+                if(!matched && p["ResearchUncertainQueries"] is JArray unresolved && unresolved.Count>0)
+                {
+                    p["QueryIndex"]=unresolved.Values<int>().Min();
+                    p.Remove("ResearchUncertainQueries");
+                    throw new HttpRequestException("Akakce: unresolved earlier search",null,HttpStatusCode.BadGateway);
+                }
+                p.Remove("ResearchUncertainQueries");
                 p["AkakceStatus"]=matched?"Matched":"NoMatch";
                 p["IsMatched"]=matched;p["IsAkakceChecked"]=true;
                 p["AkakceCheckedAt"]=DateTimeOffset.UtcNow.ToString("o");
@@ -674,8 +681,33 @@ static async Task RunResearchWorker(CancellationToken ct)
         catch(Exception ex)
         {
             var delay=Backoff(ex);
+            // A live publish can briefly invalidate the database route; retry the normal live endpoint only.
+            if(p==null && ex is HttpRequestException && ex.Message=="Spacefast/claim: A preview version reaches only its own D1 databases.")delay=30000;
             bool missingList=p!=null&&ex is HttpRequestException&&ex.Message=="Akakce: PRODUCT_LIST_MISSING";
             if(missingList)consecutiveMissingLists++;else consecutiveMissingLists=0;
+            // A missing product list is not proof of zero results. Try another permitted query,
+            // preserving the uncertain query for later retry if no verified match is found.
+            if(missingList && p!=null && lease!=null && p["PreparedQueries"] is JArray alternatives)
+            {
+                int failedIndex=p.Value<int?>("QueryIndex")??0;
+                if(failedIndex+1<alternatives.Count && consecutiveMissingLists==1)
+                {
+                    var uncertain=p["ResearchUncertainQueries"] as JArray??new JArray();
+                    if(!uncertain.Values<int>().Contains(failedIndex))uncertain.Add(failedIndex);
+                    p["ResearchUncertainQueries"]=uncertain.DeepClone();
+                    p["QueryIndex"]=failedIndex+1;
+                    p["AkakceStatus"]="Pending";
+                    try
+                    {
+                        await Bridge("finish",lease,p,new JObject{{"step","alternative_after_missing_list"},{"status","Pending"},{"engine",ResearchRules.Engine}},cooldownMs:60000);
+                        lease=null;
+                        await Task.Delay(TimeSpan.FromSeconds(60),ct);
+                        continue;
+                    }
+                    catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
+                    catch(Exception e){Console.WriteLine("RESEARCH_WORKER_SAVE_ERROR "+e.GetType().Name);}
+                }
+            }
             // An isolated parser failure is product-specific. Repeated failures keep the full backoff.
             long globalDelay=missingList&&consecutiveMissingLists==1?Math.Min(delay,60000):delay;
             bool blocked=ex is HttpRequestException he&&he.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnavailableForLegalReasons;
