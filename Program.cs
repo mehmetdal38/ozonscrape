@@ -468,7 +468,8 @@ static async Task RunCollectionWorker(CancellationToken ct)
     client.DefaultRequestHeaders.Add("X-Research-Key",key);
     client.DefaultRequestHeaders.Add("X-Collection-Worker","1");
     const string url="https://ozonresearch.space.fast/api/research/worker";
-    Console.WriteLine("COLLECTION_WORKER_STARTED mode=sequential completion-delay=1s paused-poll=5s");
+    Console.WriteLine("COLLECTION_WORKER_STARTED mode=sequential completion-delay=1s paused-poll=5s publish-recovery=bounded");
+    int publishErrors=0;
     while(!ct.IsCancellationRequested)
     {
         long wait=1000;
@@ -487,6 +488,7 @@ static async Task RunCollectionWorker(CancellationToken ct)
             else
             {
                 var result=JObject.Parse(await r.Content.ReadAsStringAsync(ct));
+                if(result["error"]==null)publishErrors=0;
                 if(result.Value<bool?>("creditsExhausted")==true)wait=300000;
                 else if(result.Value<bool?>("paused")==true||result.Value<bool?>("done")==true)wait=5000;
                 else if(result.Value<bool?>("waiting")==true)
@@ -500,6 +502,9 @@ static async Task RunCollectionWorker(CancellationToken ct)
                     // Poll the server for an explicit restart; it enforces the persisted cooldown.
                     wait=retryMs.GetValueOrDefault()<=0 && error.StartsWith("Arama sonuçları yok; sayfa ",StringComparison.Ordinal)
                         ?5000:Math.Max(60000,retryMs??900000);
+                    // A live deployment switch may invalidate an in-flight database operation.
+                    // Retry only the normal live entrypoint, with its persisted cursor and lock.
+                    if(error.Equals("SpacefastDbError: A preview version reaches only its own D1 databases.",StringComparison.Ordinal) && retryMs.GetValueOrDefault()<=0 && ++publishErrors<=3)wait=10000;
                     Console.WriteLine("COLLECTION_WORKER_ERROR "+error+" retryMs="+wait);
                 }
                 else if(result.Value<int?>("http")==200)
