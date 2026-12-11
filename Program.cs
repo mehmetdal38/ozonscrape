@@ -748,7 +748,8 @@ static async Task RunResearchWorker(CancellationToken ct)
             }
             // An isolated parser failure is product-specific. Repeated failures keep the full backoff.
             bool unresolved=p!=null&&ex is HttpRequestException&&ex.Message=="Akakce: unresolved earlier search";
-            bool invalidGroq=p!=null&&ex is HttpRequestException ge&&ge.StatusCode==HttpStatusCode.BadGateway&&(ex.Message=="Spacefast/translate: Groq geçersiz JSON içeriği"||ex.Message=="Spacefast/match: Groq geçersiz JSON içeriği");
+            bool invalidGroq=p!=null&&ex is HttpRequestException ge&&(ge.StatusCode==HttpStatusCode.BadGateway||ge.StatusCode==HttpStatusCode.OK)&&(ex.Message=="Spacefast/translate: Groq geçersiz JSON içeriği"||ex.Message=="Spacefast/match: Groq geçersiz JSON içeriği");
+            if(invalidGroq)Console.WriteLine("RESEARCH_GROQ_PRODUCT_RETRY "+(int?)((HttpRequestException)ex).StatusCode);
             long globalDelay=(missingList&&consecutiveMissingLists<3||unresolved||invalidGroq)?Math.Min(delay,60000):delay;
             bool blocked=ex is HttpRequestException he&&he.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnavailableForLegalReasons;
             Console.WriteLine("RESEARCH_WORKER_ERROR "+ex.GetType().Name+" "+ex.Message[..Math.Min(ex.Message.Length,220)]);
