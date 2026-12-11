@@ -627,13 +627,13 @@ static async Task RunResearchWorker(CancellationToken ct)
                 Clear(p,"AkakceError","ResearchRetryAt");
                 int index=Math.Clamp(p.Value<int?>("QueryIndex")??0,0,queries.Length-1);
                 var q=queries[index];
-                long searchCooldown=60000;
+                long searchCooldown=45000;
                 using(var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct))
                 {
                     var a=await Read(response,"Akakce");
                     consecutiveMissingLists=0;
                     if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
-                    searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??60,60,86400)*1000);
+                    searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??60,45,86400)*1000);
                     var ai=source.Count>0?await Bridge("match",lease,result:new JObject{{"candidates",new JArray(source.OfType<JObject>().Take(20).Select(x=>new JObject{{"code",x["code"]?.DeepClone()},{"name",x["name"]?.DeepClone()},{"brand",x["brand"]?.DeepClone()},{"url",x["url"]?.DeepClone()},{"price",x["price"]?.DeepClone()}}))}}):new JObject{{"matches",new JArray()}};
                     if(ai["matches"] is not JArray aiMatches)throw new InvalidOperationException("Groq matches missing");
                     JObject? best=null;
@@ -734,7 +734,8 @@ static async Task RunResearchWorker(CancellationToken ct)
                 }
             }
             // An isolated parser failure is product-specific. Repeated failures keep the full backoff.
-            long globalDelay=missingList?Math.Min(delay,60000):delay;
+            bool unresolved=p!=null&&ex is HttpRequestException&&ex.Message=="Akakce: unresolved earlier search";
+            long globalDelay=(missingList&&consecutiveMissingLists<3||unresolved)?Math.Min(delay,60000):delay;
             bool blocked=ex is HttpRequestException he&&he.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnavailableForLegalReasons;
             Console.WriteLine("RESEARCH_WORKER_ERROR "+ex.GetType().Name+" "+ex.Message[..Math.Min(ex.Message.Length,220)]);
             if(p!=null&&lease!=null)
