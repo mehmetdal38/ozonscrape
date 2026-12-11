@@ -296,6 +296,8 @@ static async Task RunProxyMatrix(CancellationToken ct) {
 static void MapAkakce(WebApplication app) {
     var gate = new SemaphoreSlim(1, 1);
     var nextAllowed = DateTimeOffset.MinValue;
+    const int baseIntervalSeconds = 10;
+    double intervalSeconds = baseIntervalSeconds;
     string? robots = null;
     var robotsUntil = DateTimeOffset.MinValue;
     var client = new HttpClient(new HttpClientHandler {
@@ -312,14 +314,14 @@ static void MapAkakce(WebApplication app) {
     bool AccessAllowed() => Environment.GetEnvironmentVariable("AKAKCE_ACCESS_AUTHORIZED") == "1";
     app.MapGet("/akakce/status", (HttpContext ctx) => {
         if (!IsAuthorized(ctx)) return Results.Unauthorized();
-        return Results.Json(new { service = "akakce", authorized = AccessAllowed(), minIntervalSeconds = 60, direct = true });
+        return Results.Json(new { service = "akakce", authorized = AccessAllowed(), minIntervalSeconds = intervalSeconds, direct = true });
     });
     app.MapGet("/akakce/search", async Task<IResult> (HttpContext ctx, string? q, CancellationToken ct) => {
         if (!IsAuthorized(ctx)) return Results.Unauthorized();
         if (!AccessAllowed()) return Results.Json(new { error = "AKAKCE_ACCESS_AUTHORIZATION_REQUIRED" }, statusCode: 403);
         if (string.IsNullOrWhiteSpace(q) || q.Length > 200) return Results.BadRequest(new { error = "Invalid query" });
         if (!await gate.WaitAsync(0, ct)) {
-            ctx.Response.Headers["Retry-After"] = "60";
+            ctx.Response.Headers["Retry-After"] = Math.Ceiling(intervalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
             return Results.StatusCode(429);
         }
         try {
@@ -335,21 +337,33 @@ static void MapAkakce(WebApplication app) {
                     return Results.Json(new { error = "ROBOTS_UNAVAILABLE" }, statusCode: 503);
                 }
                 robots = await rr.Content.ReadAsStringAsync(ct);
+                // Honor any declared crawl-delay conservatively, even if another agent group declares it.
+                intervalSeconds = baseIntervalSeconds;
+                foreach (var line in robots.Split('\n')) {
+                    var parts = line.Split('#',2)[0].Split(':',2);
+                    if (parts.Length == 2 && parts[0].Trim().Equals("crawl-delay",StringComparison.OrdinalIgnoreCase)
+                        && double.TryParse(parts[1].Trim(),System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var seconds)
+                        && double.IsFinite(seconds) && seconds > intervalSeconds) intervalSeconds = seconds;
+                }
+                if (intervalSeconds > 86400) {
+                    nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
+                    return Results.Json(new { error = "CRAWL_DELAY_REQUIRES_REVIEW" }, statusCode: 403);
+                }
                 robotsUntil = DateTimeOffset.UtcNow.AddHours(24);
             }
             if (!AkakceRobotsAllowed(robots, path)) {
                 nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
                 return Results.Json(new { error = "ROBOTS_DISALLOWED" }, statusCode: 403);
             }
-            nextAllowed = DateTimeOffset.UtcNow.AddSeconds(60);
+            nextAllowed = DateTimeOffset.UtcNow.AddSeconds(intervalSeconds);
             using var response = await client.GetAsync("https://www.akakce.com" + path, ct);
             int status = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode) {
                 if (status == 429) {
                     var retry = response.Headers.RetryAfter;
                     var delay = retry?.Delta ?? (retry?.Date is DateTimeOffset date ? date-DateTimeOffset.UtcNow : TimeSpan.FromMinutes(15));
-                    nextAllowed = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60,delay.TotalSeconds));
-                    ctx.Response.Headers["Retry-After"] = Math.Max(60,(long)Math.Ceiling(delay.TotalSeconds)).ToString();
+                    nextAllowed = DateTimeOffset.UtcNow.AddSeconds(Math.Max(Math.Max(60,intervalSeconds),delay.TotalSeconds));
+                    ctx.Response.Headers["Retry-After"] = Math.Ceiling(Math.Max(Math.Max(60,intervalSeconds),delay.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
                 } else if (status is 401 or 403 or 451 || status is >=300 and <400) {
                     nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
                 }
@@ -383,7 +397,7 @@ static void MapAkakce(WebApplication app) {
                 imageUrl=SafeUrl(x.Value<string>("imageUrl"),false)
             }).Where(x=>x.code>0&&x.price>0&&!string.IsNullOrWhiteSpace(x.name))
                 .OrderBy(x=>x.price).Take(20).ToList();
-            return Results.Json(new { candidates=found, count=found.Count });
+            return Results.Json(new { candidates=found, count=found.Count, minIntervalSeconds=intervalSeconds });
         } catch (OperationCanceledException) { return Results.Json(new { error="REQUEST_TIMEOUT" },statusCode:503); }
           catch (Exception ex) { Console.WriteLine("AKAKCE_SEARCH_ERROR "+ex.GetType().Name); return Results.Json(new { error="SEARCH_FAILED" },statusCode:502); }
         finally { gate.Release(); }
