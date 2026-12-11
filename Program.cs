@@ -386,7 +386,21 @@ static void MapAkakce(WebApplication app) {
             var props = JObject.Parse(HtmlEntity.DeEntitize(node.GetAttributeValue("props","")));
             var decoded = DecodeAstro(new JArray(0,props));
             var products = decoded.SelectToken("searchData.productList.products") as JArray;
-            if (products == null) return Results.Json(new { error = "PRODUCT_LIST_MISSING" },statusCode:502);
+            if (products == null) {
+                var searchData = decoded.SelectToken("searchData");
+                var list = searchData?["productList"];
+                // Only explicit empty-result evidence counts as an empty search.
+                var visible = HtmlEntity.DeEntitize(doc.DocumentNode.SelectSingleNode("//main")?.InnerText ?? "");
+                bool empty = list?.Type == JTokenType.Null && searchData is JObject &&
+                    (searchData.Value<int?>("totalCount")==0 || searchData.Value<int?>("productCount")==0);
+                empty = empty || System.Text.RegularExpressions.Regex.IsMatch(visible,@"(?:ürün bulunamadı|sonuç bulunamadı|sonuç bulunmamaktadır|aradığınız ürün bulunamadı)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if(empty) {
+                    Console.WriteLine("AKAKCE_EXPLICIT_EMPTY");
+                    return Results.Json(new { candidates=Array.Empty<object>(),count=0,minIntervalSeconds=intervalSeconds });
+                }
+                Console.WriteLine("AKAKCE_LIST_SHAPE "+(searchData is JObject obj?string.Join(",",obj.Properties().Select(x=>x.Name+":"+x.Value.Type)):"searchData missing"));
+                return Results.Json(new { error = "PRODUCT_LIST_MISSING" },statusCode:502);
+            }
             string? SafeUrl(string? input, bool product) {
                 if (string.IsNullOrWhiteSpace(input) || !Uri.TryCreate(new Uri("https://www.akakce.com"), input, out var u) || u.Scheme!="https") return null;
                 if (product && u.Host!="www.akakce.com" && u.Host!="akakce.com") return null;
