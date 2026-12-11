@@ -468,11 +468,10 @@ static async Task RunCollectionWorker(CancellationToken ct)
     client.DefaultRequestHeaders.Add("X-Research-Key",key);
     client.DefaultRequestHeaders.Add("X-Collection-Worker","1");
     const string url="https://ozonresearch.space.fast/api/research/worker";
-    Console.WriteLine("COLLECTION_WORKER_STARTED interval=60s");
+    Console.WriteLine("COLLECTION_WORKER_STARTED mode=sequential completion-delay=1s");
     while(!ct.IsCancellationRequested)
     {
-        var started=DateTimeOffset.UtcNow;
-        long wait=60000;
+        long wait=1000;
         try
         {
             using var body=new StringContent("{}",Encoding.UTF8,"application/json");
@@ -490,7 +489,8 @@ static async Task RunCollectionWorker(CancellationToken ct)
                 var result=JObject.Parse(await r.Content.ReadAsStringAsync(ct));
                 if(result.Value<bool?>("paused")==true||result.Value<bool?>("done")==true||result.Value<bool?>("creditsExhausted")==true)wait=300000;
                 else if(result.Value<bool?>("waiting")==true)
-                    wait=Math.Max(60000,(result.Value<long?>("next")??0)-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    wait=Math.Max(1000,(result.Value<long?>("next")??0)-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                else if(result.Value<bool?>("busy")==true)wait=2000;
                 else if(result["error"]!=null)
                 {
                     wait=Math.Max(60000,result.Value<long?>("retryMs")??900000);
@@ -502,8 +502,8 @@ static async Task RunCollectionWorker(CancellationToken ct)
         }
         catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
         catch(Exception ex){wait=900000;Console.WriteLine("COLLECTION_WORKER_ERROR "+ex.GetType().Name);}
-        var elapsed=(long)(DateTimeOffset.UtcNow-started).TotalMilliseconds;
-        try{await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(wait-elapsed,1000,86400000)),ct);}catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
+        // Begin the next request only after this request has fully completed.
+        try{await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(wait,1000,86400000)),ct);}catch(OperationCanceledException) when(ct.IsCancellationRequested){break;}
     }
 }
 
