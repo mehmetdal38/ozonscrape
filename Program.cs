@@ -708,7 +708,7 @@ static async Task RunResearchWorker(CancellationToken ct)
 
 static class ResearchRules
 {
-    const string Version="rules-v3";
+    const string Version="rules-v4";
     static readonly (string Key,string Pattern,string Query)[] Series={
         ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
         ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
@@ -840,12 +840,44 @@ static class ResearchRules
         var names=new[]{"Faber-Castell","Bioxcin","Dalan","Palmolive","Nishman","ExtraHair","Softto Plus","Sleepy","Predox","Bella Veza","MiSQWO","Bosch","Tefal","Korkmaz","Karaca","Paşabahçe","Arko","Eyüp Sabri Tuncer","Farmasi","Otacı","Hobby","Duru","Bingo","Peros","ABC","Uni Baby","Mustela","Sebamed","Nivea","L'Oréal","Garnier","Bioderma","Knipex","Makita","Pilot","Pentel","LEGO"};
         return names.OrderByDescending(n=>n.Length).FirstOrDefault(n=>ContainsPhrase(title,n))??"";
     }
+    static string SearchBrand(JObject p)
+    {
+        var brand=BrandFor(p);if(brand.Length>0)return brand;
+        var title=p.Value<string>("Name")??"";
+        var names=new[]{"Brother","Canon","Epson","HP","InkTec","Panasonic","Casio","Sharpie","Hoco"};
+        return names.FirstOrDefault(n=>ContainsPhrase(title,n))??"";
+    }
+    // Search codes may be shorter than strict identity codes. Use these only for discovery.
+    static string[] DiscoveryCodes(string raw)
+    {
+        var matches=Regex.Matches(Norm(raw),@"(?<![\p{L}\p{N}])(?:[a-z]{1,6}[- ]?\d{2,}[a-z0-9-]*|\d[a-z][a-z0-9]{4,})(?![\p{L}\p{N}])");
+        return matches.Select(m=>m.Value).Where(x=>!Has(x,@"^x\s*\d+$")).Distinct().Take(4).ToArray();
+    }
+    static string? FocusedQuery(JObject p)
+    {
+        var raw=p.Value<string>("Name")??"";var brand=SearchBrand(p);var norm=Norm(raw);
+        if(brand=="Palmolive"&&Has(norm,@"гель\s+для\s+душа"))
+        {
+            // Mixed fragrance bundles must not be confused with one fragrance.
+            var variants=new List<string>();
+            if(Has(norm,@"спорт|\bsport\b"))variants.Add("Sport");
+            if(Has(norm,@"цитрусов"))variants.Add("narenciye");
+            if(Has(norm,@"арктическ"))variants.Add("Arctic");
+            if(variants.Count==1&&!raw.Contains("+"))return string.Join(" ",new[]{"Palmolive Men",variants[0],"duş jeli"}.Concat(Regex.Matches(norm,@"\d+\s*мл").Select(m=>m.Value.Replace("мл"," ml")).Distinct()).Concat(Qty(raw).Select(n=>n+" adet")));
+        }
+        if(new[]{"Brother","Canon","Epson","HP","Panasonic","Casio"}.Contains(brand,StringComparer.OrdinalIgnoreCase))
+        {
+            var codes=DiscoveryCodes(raw);if(codes.Length>0)return brand+" "+codes[0];
+        }
+        return null;
+    }
     public static string[] Queries(JObject p)
     {
         var raw=p.Value<string>("Name")??"";var brand=BrandFor(p);
         var q=new List<string>();
         void Add(string? v){v=v?.Trim();if(!string.IsNullOrWhiteSpace(v)&&v.Length<=200&&!v.Any(char.IsControl)&&!q.Any(x=>Words(x)==Words(v)))q.Add(v);}
         Add(p.Value<string>("ResearchReviewQuery"));
+        Add(FocusedQuery(p));
         Add(Query(p));
         var codes=Codes(raw);
         var catalog=p["ResearchCatalogHint"]?.Value<string>("code");
@@ -991,8 +1023,17 @@ static class ResearchRules
         reviewedCandidate["code"]=124;reviewedCandidate["url"]="https://www.akakce.com/test/en-ucuz-test-fiyati,124.html";
         var differentId=Match(reviewedSource,reviewedCandidate).Score<95;
         passed+=(baseline?1:0)+(accepted?1:0)+(rejected?1:0)+(differentId?1:0);
-        Console.WriteLine("RULE_SELF_TEST "+passed+"/"+(samples.Length+4));
-        if(passed!=samples.Length+4)throw new InvalidOperationException("Product rule self-tests failed");
+        var discoveryTests=new[]{
+            (new JObject{{"Name","Brothers Картридж Brother LC472XLC Cyan оригинал 1 шт"}},"Brother lc472xlc"),
+            (new JObject{{"Name","Canon Чернила Canon GI-41 G1420 G2420 4 цвета"}},"Canon gi-41"),
+            (new JObject{{"Name","Научный калькулятор Casio FX-991CW Черный"}},"Casio fx-991cw"),
+            (new JObject{{"Name","Парфюмированный гель для душа Palmolive Мужской Спорт 750 мл 2 шт"}},"Palmolive Men Sport"),
+            (new JObject{{"Name","Парфюмированный гель для душа Palmolive Мужской Арктический Ветер 750 мл 2 шт"}},"Palmolive Men Arctic")
+        };
+        foreach(var (product,expected) in discoveryTests){if(Queries(product).FirstOrDefault()?.StartsWith(expected,StringComparison.OrdinalIgnoreCase)==true)passed++;else Console.WriteLine("RULE_SELF_TEST_FAILED discovery "+expected);}
+        var total=samples.Length+4+discoveryTests.Length;
+        Console.WriteLine("RULE_SELF_TEST "+passed+"/"+total);
+        if(passed!=total)throw new InvalidOperationException("Product rule self-tests failed");
     }
     public static string Engine=>Version;
 }
