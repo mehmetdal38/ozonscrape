@@ -744,7 +744,7 @@ static class ResearchRules
         }
         return a;
     }
-    static HashSet<string> Grades(string text)=>Regex.Matches(Norm(text),@"(?<![a-z0-9])(?:[2-9][bh]|hb|[bhf])(?![a-z0-9])").Select(m=>m.Value).ToHashSet(StringComparer.Ordinal);
+    static HashSet<string> Grades(string text)=>Regex.Matches(Norm(text),@"(?<![a-z0-9])(?:[2-9][bh]|hb)(?![a-z0-9])").Select(m=>m.Value).ToHashSet(StringComparer.Ordinal);
     static string[] Codes(string text)
     {
         var s=Norm(text);
@@ -760,7 +760,7 @@ static class ResearchRules
     }
     public static string Query(JObject p)
     {
-        var raw=p.Value<string>("Name")??"",brand=p.Value<string>("Brand")??"";
+        var raw=p.Value<string>("Name")??"";var brand=p.Value<string>("Brand")??"";
         var text=Words(raw);var pieces=new List<string>();
         void Add(string? s){if(!string.IsNullOrWhiteSpace(s)&&!pieces.Any(x=>Words(x)==Words(s)))pieces.Add(s);}
         Add(brand);
@@ -777,8 +777,8 @@ static class ResearchRules
     }
     public static (int Score,string Reason) Match(JObject p,JObject x)
     {
-        var raw=p.Value<string>("Name")??"",target=x.Value<string>("name")??"",brand=p.Value<string>("Brand")??"";
-        var link=x.Value<string>("url")??"",code=x["code"]?.ToString()??"";
+        var raw=p.Value<string>("Name")??"";var target=x.Value<string>("name")??"";var brand=p.Value<string>("Brand")??"";
+        var link=x.Value<string>("url")??"";var code=x["code"]?.ToString()??"";
         if(!Uri.TryCreate(link,UriKind.Absolute,out var u)||u.Scheme!="https"||(u.Host!="akakce.com"&&u.Host!="www.akakce.com")||string.IsNullOrEmpty(code)||!u.AbsolutePath.EndsWith(","+code+".html",StringComparison.OrdinalIgnoreCase))return (0,"Doğrudan ürün URL / kod eksik");
         if(brand.Length<2||!ContainsPhrase(target,brand))return (0,"Marka doğrulanamadı");
         var explicitBrand=x.Value<string>("brand");if(!string.IsNullOrWhiteSpace(explicitBrand)&&Compact(explicitBrand)!=Compact(brand))return (0,"Marka farklı");
