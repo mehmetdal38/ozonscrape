@@ -600,7 +600,7 @@ static async Task RunResearchWorker(CancellationToken ct)
         {
             var claim=await Bridge("claim");
             if(claim.Value<bool?>("paused")==true||claim.Value<bool?>("idle")==true){wait=30000;}
-            else if(claim.Value<bool?>("waiting")==true){wait=Math.Clamp((claim.Value<long?>("next")??Now()+10000)-Now(),10000,900000);}
+            else if(claim.Value<bool?>("waiting")==true){wait=Math.Clamp((claim.Value<long?>("next")??Now()+10000)-Now(),10000,30000);}
             else if(claim.Value<bool?>("busy")==true){wait=10000;}
             else
             {
