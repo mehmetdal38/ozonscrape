@@ -483,6 +483,7 @@ static async Task RunResearchWorker(CancellationToken ct)
         if(product&&uri.Host!="akakce.com"&&uri.Host!="www.akakce.com")return null;
         return uri.AbsoluteUri;
     }
+    int consecutiveMissingLists=0;
     Console.WriteLine("RESEARCH_WORKER_STARTED");
     while(!ct.IsCancellationRequested)
     {
@@ -521,6 +522,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                     {
                         using var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct);
                         var a=await Read(response,"Akakce");
+                        consecutiveMissingLists=0;
                         if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
                         var candidates=new JArray();
                         foreach(var x in source.OfType<JObject>().Take(20))
@@ -588,6 +590,10 @@ static async Task RunResearchWorker(CancellationToken ct)
         catch(Exception ex)
         {
             var delay=Backoff(ex);
+            bool missingList=p!=null&&ex is HttpRequestException&&ex.Message=="Akakce: PRODUCT_LIST_MISSING";
+            if(missingList)consecutiveMissingLists++;else consecutiveMissingLists=0;
+            // An isolated parser failure is product-specific. Repeated failures keep the full backoff.
+            long globalDelay=missingList&&consecutiveMissingLists==1?Math.Min(delay,60000):delay;
             bool blocked=ex is HttpRequestException he&&he.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnavailableForLegalReasons;
             Console.WriteLine("RESEARCH_WORKER_ERROR "+ex.GetType().Name+" "+ex.Message[..Math.Min(ex.Message.Length,220)]);
             if(p!=null&&lease!=null)
@@ -598,12 +604,12 @@ static async Task RunResearchWorker(CancellationToken ct)
                     p["AkakceError"]=ex.Message[..Math.Min(ex.Message.Length,300)];
                     p["ResearchAttempts"]=(p.Value<int?>("ResearchAttempts")??0)+1;
                     p["ResearchRetryAt"]=Now()+delay;
-                    await Bridge("finish",lease,p,new JObject{{"error",p["AkakceError"]?.DeepClone()},{"blocked",blocked},{"retryAt",p["ResearchRetryAt"]?.DeepClone()}},delay,blocked);
+                    await Bridge("finish",lease,p,new JObject{{"error",p["AkakceError"]?.DeepClone()},{"blocked",blocked},{"retryAt",p["ResearchRetryAt"]?.DeepClone()}},globalDelay,blocked);
                     lease=null;
                 }
                 catch(Exception e){Console.WriteLine("RESEARCH_WORKER_SAVE_ERROR "+e.GetType().Name);}
             }
-            wait=Math.Min(delay,60000);
+            wait=Math.Min(globalDelay,60000);
         }
         finally
         {
