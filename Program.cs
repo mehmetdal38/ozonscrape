@@ -589,6 +589,7 @@ static async Task RunResearchWorker(CancellationToken ct)
         return uri.AbsoluteUri;
     }
     int consecutiveMissingLists=0;
+    string? lastMissingListSku=null;
     ResearchRules.SelfTest();
     Console.WriteLine("RESEARCH_WORKER_STARTED "+ResearchRules.Engine);
     while(!ct.IsCancellationRequested)
@@ -631,7 +632,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                 using(var response=await client.GetAsync(localUrl+"/akakce/search?q="+Uri.EscapeDataString(q),ct))
                 {
                     var a=await Read(response,"Akakce");
-                    consecutiveMissingLists=0;
+                    consecutiveMissingLists=0;lastMissingListSku=null;
                     if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
                     searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??60,45,86400)*1000);
                     var ai=source.Count>0?await Bridge("match",lease,result:new JObject{{"candidates",new JArray(source.OfType<JObject>().Take(20).Select(x=>new JObject{{"code",x["code"]?.DeepClone()},{"name",x["name"]?.DeepClone()},{"brand",x["brand"]?.DeepClone()},{"url",x["url"]?.DeepClone()},{"price",x["price"]?.DeepClone()}}))}}):new JObject{{"matches",new JArray()}};
@@ -709,7 +710,7 @@ static async Task RunResearchWorker(CancellationToken ct)
             // A live publish can briefly invalidate the database route; retry the normal live endpoint only.
             if(p==null && ex is HttpRequestException && ex.Message=="Spacefast/claim: A preview version reaches only its own D1 databases.")delay=30000;
             bool missingList=p!=null&&ex is HttpRequestException&&ex.Message=="Akakce: PRODUCT_LIST_MISSING";
-            if(missingList)consecutiveMissingLists++;else consecutiveMissingLists=0;
+            if(missingList){var failedSku=p!["Sku"]?.ToString();if(lastMissingListSku!=failedSku)consecutiveMissingLists++;lastMissingListSku=failedSku;}else{consecutiveMissingLists=0;lastMissingListSku=null;}
             // A missing product list is not proof of zero results. Try another permitted query,
             // preserving the uncertain query for later retry if no verified match is found.
             if(missingList && p!=null && lease!=null && p["PreparedQueries"] is JArray alternatives)
