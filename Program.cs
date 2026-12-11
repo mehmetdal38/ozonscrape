@@ -714,8 +714,12 @@ static class ResearchRules
     static string Norm(string? s)
     {
         var b=new StringBuilder();
-        foreach(char c in (s??"").ToLowerInvariant().Replace('ı','i').Normalize(NormalizationForm.FormD))
-            if(System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c)!=System.Globalization.UnicodeCategory.NonSpacingMark)b.Append(c);
+        foreach(char c in (s??"").ToLowerInvariant().Replace('ı','i').Replace('ё','е'))
+        {
+            if(c>='\u0400'&&c<='\u052f'){b.Append(c);continue;}
+            foreach(char d in c.ToString().Normalize(NormalizationForm.FormD))
+                if(System.Globalization.CharUnicodeInfo.GetUnicodeCategory(d)!=System.Globalization.UnicodeCategory.NonSpacingMark)b.Append(d);
+        }
         var v=b.ToString().Normalize(NormalizationForm.FormC).Replace('’','\'').Replace('×','x');
         v=Regex.Replace(v,@"(?<=\d),(?=\d)",".");
         return Regex.Replace(v,@"[\u2010-\u2015\u2212]", "-").Trim();
@@ -820,6 +824,8 @@ static class ResearchRules
             ("Faber-Castell","Faber-Castell Pitt Graphite Matt","Faber-Castell Pitt Graphite Matt 6'lı Set",false),
             ("Faber-Castell","Faber-Castell Polychromos 120 цветов деревянный кейс","Faber-Castell Polychromos Ahşap Kutulu 120'li Kuru Boya Seti",true),
             ("Faber-Castell","Faber-Castell Polychromos 120 цветов металлический кейс","Faber-Castell Polychromos Ahşap Kutulu 120'li Kuru Boya Seti",false),
+            ("Faber-Castell","Faber-Castell Polychromos 120 цветов металлический кейс","Faber-Castell Polychromos Metal Kutulu 120'li Kuru Boya Seti",true),
+            ("Faber-Castell","Faber-Castell Polychromos 120 цветов металлический кейс","Faber-Castell Polychromos 120'li Kuru Boya Seti",false),
             ("Faber-Castell","Faber-Castell Soft pastels 48 цветов мини мелки","Faber-Castell Creative Studio Soft Mini 48'li Toz Pastel Boya",true),
             ("Bosch","Комплект распылительных форсунок Bosch, 12000903","Bosch 1600A02Z9F 1/2 Cırcırlı 25 Parça Lokma Takımı",false),
             ("Knipex","Knipex 87 01 250 клещи","Knipex 87 01 250 Pense",true),
