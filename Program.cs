@@ -390,15 +390,27 @@ static void MapAkakce(WebApplication app) {
                 var searchData = decoded.SelectToken("searchData");
                 var list = searchData?["productList"];
                 // Only explicit empty-result evidence counts as an empty search.
-                var visible = HtmlEntity.DeEntitize(doc.DocumentNode.SelectSingleNode("//main")?.InnerText ?? "");
+                var visibleNodes=doc.DocumentNode.SelectNodes("//body//text()[not(ancestor::script) and not(ancestor::style) and not(ancestor::noscript) and not(ancestor::template)]");
+                var visible=HtmlEntity.DeEntitize(string.Join(" ",visibleNodes?.Select(n=>n.InnerText)??Enumerable.Empty<string>()));
+                visible=System.Text.RegularExpressions.Regex.Replace(visible,@"\s+"," ");
+                var meta=searchData?["metadata"] as JObject;
                 bool empty = list?.Type == JTokenType.Null && searchData is JObject &&
                     (searchData.Value<int?>("totalCount")==0 || searchData.Value<int?>("productCount")==0);
-                empty = empty || System.Text.RegularExpressions.Regex.IsMatch(visible,@"(?:ürün bulunamadı|sonuç bulunamadı|sonuç bulunmamaktadır|aradığınız ürün bulunamadı)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                empty = empty || System.Text.RegularExpressions.Regex.IsMatch(visible,@"(?:ürün bulunamadı|sonuç bulunamadı|sonuç bulunmamaktadır|aradığınız ürün bulunamadı|aramanıza uygun (?:ürün|sonuç) bulunamadı|aranan (?:ürün|kelime) bulunamadı|(?:ürün|sonuç) bulunamadı|(?:hiçbir|herhangi bir) (?:ürün|sonuç) bulunamadı|(?:ürün|sonuç) bulunmamıştır|(?:ürün|sonuç) bulunmadı|(?:ürün|sonuç) bulunmuyor|sonuç yok|0 sonuç bulundu)",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if(!empty&&meta!=null){
+                    foreach(var key in new[]{"totalCount","productCount","resultCount","totalResults","totalProductCount"})
+                        if(meta[key]?.Type==JTokenType.Integer&&meta.Value<long>(key)==0)empty=true;
+                    foreach(var key in new[]{"noResults","noResult","isEmpty"})
+                        if(meta[key]?.Type==JTokenType.Boolean&&meta.Value<bool>(key))empty=true;
+                }
                 if(empty) {
                     Console.WriteLine("AKAKCE_EXPLICIT_EMPTY");
                     return Results.Json(new { candidates=Array.Empty<object>(),count=0,minIntervalSeconds=intervalSeconds });
                 }
                 Console.WriteLine("AKAKCE_LIST_SHAPE "+(searchData is JObject obj?string.Join(",",obj.Properties().Select(x=>x.Name+":"+x.Value.Type)):"searchData missing"));
+                Console.WriteLine("AKAKCE_METADATA_SHAPE "+(meta==null?"none":string.Join(",",meta.Properties().Take(25).Select(x=>x.Name+":"+x.Value.Type+(x.Value.Type==JTokenType.Integer||x.Value.Type==JTokenType.Boolean?"="+x.Value.ToString():"")))));
+                var messages=System.Text.RegularExpressions.Regex.Matches(visible,@"[^.!?]{0,90}(?:bulunamad[ıi]|bulunma[dtm]|sonuç|sonuc|arama)[^.!?]{0,90}",System.Text.RegularExpressions.RegexOptions.IgnoreCase).Cast<System.Text.RegularExpressions.Match>().Select(m=>m.Value.Trim()).Where(v=>v.Length>0).Take(5);
+                Console.WriteLine("AKAKCE_EMPTY_TEXT "+string.Join(" | ",messages));
                 return Results.Json(new { error = "PRODUCT_LIST_MISSING" },statusCode:502);
             }
             string? SafeUrl(string? input, bool product) {
