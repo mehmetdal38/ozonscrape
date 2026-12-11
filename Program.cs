@@ -765,11 +765,12 @@ static async Task RunResearchWorker(CancellationToken ct)
 
 static class ResearchRules
 {
-    const string Version="groq-rules-v6";
+    const string Version="groq-rules-v7";
     static readonly (string Key,string Pattern,string Query)[] Series={
         ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
         ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
         ("atopicare",@"\batopicare\b","Atopicare"),
+        ("bioxcin forte",@"\bbioxcin\s+forte\b","Bioxcin Forte"),
         ("connector",@"\bconnector\b","Connector"),
         ("connector dino",@"\bdino(?:saur)?\b","Dino"),
         ("pitt pastel",@"\bpitt\s+pastel\b","Pitt Pastel"),
@@ -825,7 +826,7 @@ static class ResearchRules
         ("cardboard",@"картонн\w*|karton\s+kutu|cardboard","karton kutu"),
         ("conditioner",@"кондиционер|sac\s+kremi|hair\s+conditioner","saç kremi"),
         ("anti dandruff",@"перхот|kepek|anti\s+dandruff","kepeğe karşı"),
-        ("hair loss",@"выпадени\w*\s+волос|sac\s+dokulme|hair\s+loss","saç dökülmesine karşı"),
+        ("hair loss",@"выпадени\w*(?:\s+\p{L}+){0,5}\s+волос|sac\s+dokulme|hair\s+loss","saç dökülmesine karşı"),
         ("volume care",@"дополнительн\w*\s+об[ъь]ем|об[ъь]ем\s+и\s+сил|hacim|volumizing","hacim"),
         ("mini",@"\bmini\b|мини","mini"),
         ("metallic",@"металлик|металлизир|metalik|metallic","metalik"),
@@ -1020,8 +1021,9 @@ static class ResearchRules
         if(package!=null&&packages.Contains(package)&&sv.Contains(package)&&!tv.Overlaps(packages))tv.Add(package);
         if(!sv.SetEquals(tv))return (90,"Renk, kutu veya varyant farklı/belirsiz");
         // A mixed gift set cannot match an individual product even if its volume agrees.
-        bool bundle(string v)=>Has(Norm(v),@"\+|набор|комплект|(?:hediye|bakim)\s+seti|\bbundle\b");
+        bool bundle(string v)=>Has(Norm(v),@"\+|набор|комплект|(?:hediye|bakim)\s+seti|\bbundle\b|\b(?:kit|seti|set)\b|\b\d+\s*[xх×]\s*\d+|\b\d+\s*al\s*\d+\s*ode|\b\d+\s*adet");
         if(bundle(raw)&&!bundle(target)&&!(a.Contains("art set")||a.Contains("design set"))&&sq.Count==0&&sc.Length==0)return (90,"Karma paket içeriği doğrulanamadı");
+        if(!bundle(raw)&&bundle(target)&&sq.Count==0&&(st is "shampoo" or "skin cream" or "shower gel"))return (70,"Tekli ürün yerine set veya çoklu paket");
         var sg=Grades(raw);var tg=Grades(target);
         if(sg.Count==0&&evidence?.Value<string>("sourceGrades") is string grades&&grades.Length<=40)
         {
@@ -1055,6 +1057,9 @@ static class ResearchRules
             ("Tefal","Tefal сковорода 28 см","Tefal 28 cm Tava",false),
             ("","Крем для лица и тела Bioxcin Atopicare увлажняющий, для сухой и атопичной кожи, с церамидами, 500 мл","Bioxcin Atopicare Atopiye Eğilimli Ciltler için Besleyici Krem 500 ml",true),
             ("","Крем Bioxcin Atopicare 500 мл","Bioxcin Atopicare Krem 250 ml",false),
+            ("","Шампунь для волос Bioxcin Forte против интенсивного выпадения и для укрепления волос, 300 мл","Bioxcin Forte 300 ml Saç Dökülmesine Karşı Şampuan",true),
+            ("","Шампунь для волос Bioxcin Forte против интенсивного выпадения и для укрепления волос, 300 мл","Bioxcin Forte 300 ml 2 Adet Saç Dökülmesine Karşı Şampuan",false),
+            ("","Шампунь для волос Bioxcin Forte против интенсивного выпадения и для укрепления волос, 300 мл","Bioxcin Forte Yoğun Bakım Kiti 300 ml Dökülme Karşıtı Bitkisel Şampuan ve Serum Seti",false),
             ("Faber-Castell","Faber-Castell Фломастеры для рисования набор 20 цветов Connector Dinosaur","Faber-Castell Dino Connector 20'li Keçeli Kalem Seti",true),
             ("Faber-Castell","Faber-Castell Фломастеры для рисования набор 20 цветов Connector Dinosaur","Faber-Castell Connector Unicorn 20'li Keçeli Kalem Seti",false),
             ("","Dalan Подарочный Набор Шампунь 450 мл + Кондиционер Уход и Восстановление 450 мл","Dalan Zeytinyağlı Şampuan 450 ml",false)
