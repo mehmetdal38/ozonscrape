@@ -431,8 +431,7 @@ static bool AkakceRobotsAllowed(string robots, string path) {
 static async Task RunResearchWorker(CancellationToken ct)
 {
     var key=Environment.GetEnvironmentVariable("AKAKCE_SERVICE_KEY");
-    var spaceToken=Environment.GetEnvironmentVariable("SPACEFAST_WORKER_TOKEN");
-    if(string.IsNullOrWhiteSpace(key)||string.IsNullOrWhiteSpace(spaceToken)||Environment.GetEnvironmentVariable("RESEARCH_WORKER_ENABLED")=="0"){Console.WriteLine("RESEARCH_WORKER_WAITING_FOR_CREDENTIAL");return;}
+    if(string.IsNullOrWhiteSpace(key)||Environment.GetEnvironmentVariable("RESEARCH_WORKER_ENABLED")=="0"){Console.WriteLine("RESEARCH_WORKER_WAITING_FOR_CREDENTIAL");return;}
     const string bridgeUrl="https://ozonresearch.space.fast/api/research/worker";
     var localUrl="http://127.0.0.1:"+(Environment.GetEnvironmentVariable("PORT")??"8080");
     using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false}){Timeout=TimeSpan.FromSeconds(40)};
@@ -474,7 +473,6 @@ static async Task RunResearchWorker(CancellationToken ct)
         if(blocked)payload["blocked"]=true;
         using var body=new StringContent(payload.ToString(Newtonsoft.Json.Formatting.None),Encoding.UTF8,"application/json");
         using var request=new HttpRequestMessage(HttpMethod.Post,bridgeUrl){Content=body};
-        request.Headers.TryAddWithoutValidation("X-SF-Authorization","Bearer "+spaceToken);
         using var response=await client.SendAsync(request,ct);
         return await Read(response,"Spacefast/"+op);
     }
