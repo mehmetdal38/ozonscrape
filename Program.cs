@@ -35,6 +35,7 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
         return Results.Json(new { cookieReceived = received, method = context.Request.Method });
     });
 }
+MapAkakce(app);
 await app.StartAsync();
 if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     await gate.WaitAsync();
@@ -289,4 +290,123 @@ static async Task RunProxyMatrix(CancellationToken ct) {
     }
     Finished:
     Console.WriteLine("PROXY_MATRIX_COMPLETE " + JsonSerializer.Serialize(new { count, planned = 16 }));
+}
+
+
+static void MapAkakce(WebApplication app) {
+    var gate = new SemaphoreSlim(1, 1);
+    var nextAllowed = DateTimeOffset.MinValue;
+    string? robots = null;
+    var robotsUntil = DateTimeOffset.MinValue;
+    var client = new HttpClient(new HttpClientHandler {
+        UseProxy = false, UseCookies = false, AllowAutoRedirect = false,
+        AutomaticDecompression = DecompressionMethods.All
+    }) { Timeout = TimeSpan.FromSeconds(25) };
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("OzonResearch/1.0");
+    bool IsAuthorized(HttpContext ctx) {
+        var key = Environment.GetEnvironmentVariable("AKAKCE_SERVICE_KEY");
+        var given = ctx.Request.Headers["X-Research-Key"].ToString();
+        return !string.IsNullOrEmpty(key) && CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(given));
+    }
+    bool AccessAllowed() => Environment.GetEnvironmentVariable("AKAKCE_ACCESS_AUTHORIZED") == "1";
+    app.MapGet("/akakce/status", (HttpContext ctx) => {
+        if (!IsAuthorized(ctx)) return Results.Unauthorized();
+        return Results.Json(new { service = "akakce", authorized = AccessAllowed(), minIntervalSeconds = 60, direct = true });
+    });
+    app.MapGet("/akakce/search", async Task<IResult> (HttpContext ctx, string? q, CancellationToken ct) => {
+        if (!IsAuthorized(ctx)) return Results.Unauthorized();
+        if (!AccessAllowed()) return Results.Json(new { error = "AKAKCE_ACCESS_AUTHORIZATION_REQUIRED" }, statusCode: 403);
+        if (string.IsNullOrWhiteSpace(q) || q.Length > 200) return Results.BadRequest(new { error = "Invalid query" });
+        if (!await gate.WaitAsync(0, ct)) {
+            ctx.Response.Headers["Retry-After"] = "60";
+            return Results.StatusCode(429);
+        }
+        try {
+            if (nextAllowed > DateTimeOffset.UtcNow) {
+                ctx.Response.Headers["Retry-After"] = Math.Max(1, (int)Math.Ceiling((nextAllowed-DateTimeOffset.UtcNow).TotalSeconds)).ToString();
+                return Results.StatusCode(429);
+            }
+            var path = "/arama/?q=" + Uri.EscapeDataString(q.Trim());
+            if (robots == null || DateTimeOffset.UtcNow >= robotsUntil) {
+                using var rr = await client.GetAsync("https://www.akakce.com/robots.txt", ct);
+                if (!rr.IsSuccessStatusCode) {
+                    nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
+                    return Results.Json(new { error = "ROBOTS_UNAVAILABLE" }, statusCode: 503);
+                }
+                robots = await rr.Content.ReadAsStringAsync(ct);
+                robotsUntil = DateTimeOffset.UtcNow.AddHours(24);
+            }
+            if (!AkakceRobotsAllowed(robots, path)) {
+                nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
+                return Results.Json(new { error = "ROBOTS_DISALLOWED" }, statusCode: 403);
+            }
+            nextAllowed = DateTimeOffset.UtcNow.AddSeconds(60);
+            using var response = await client.GetAsync("https://www.akakce.com" + path, ct);
+            int status = (int)response.StatusCode;
+            if (!response.IsSuccessStatusCode) {
+                if (status == 429) {
+                    var retry = response.Headers.RetryAfter;
+                    var delay = retry?.Delta ?? (retry?.Date is DateTimeOffset date ? date-DateTimeOffset.UtcNow : TimeSpan.FromMinutes(15));
+                    nextAllowed = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60,delay.TotalSeconds));
+                    ctx.Response.Headers["Retry-After"] = Math.Max(60,(long)Math.Ceiling(delay.TotalSeconds)).ToString();
+                } else if (status is 401 or 403 or 451 || status is >=300 and <400) {
+                    nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
+                }
+                return Results.Json(new { error = "Akakce HTTP " + status }, statusCode: status is >=400 and <=599 ? status : 503);
+            }
+            var html = await response.Content.ReadAsStringAsync(ct);
+            var doc = new HtmlDocument();
+            doc.LoadHtml(html);
+            var title = doc.DocumentNode.SelectSingleNode("//title")?.InnerText ?? "";
+            if (new[]{"captcha","access denied","challenge","just a moment","verify","robot"}.Any(x=>title.Contains(x,StringComparison.OrdinalIgnoreCase))) {
+                nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
+                return Results.Json(new { error = "AKAKCE_ACCESS_CHALLENGE" }, statusCode:403);
+            }
+            var node = doc.DocumentNode.SelectSingleNode("//astro-island[contains(@component-url,'SearchWrapper')]");
+            if (node == null) return Results.Json(new { error = "SEARCH_FORMAT_CHANGED" }, statusCode:502);
+            var props = JObject.Parse(HtmlEntity.DeEntitize(node.GetAttributeValue("props","")));
+            var decoded = DecodeAstro(new JArray(0,props));
+            var products = decoded.SelectToken("searchData.productList.products") as JArray;
+            if (products == null) return Results.Json(new { error = "PRODUCT_LIST_MISSING" },statusCode:502);
+            string? SafeUrl(string? input, bool product) {
+                if (string.IsNullOrWhiteSpace(input) || !Uri.TryCreate(new Uri("https://www.akakce.com"), input, out var u) || u.Scheme!="https") return null;
+                if (product && u.Host!="www.akakce.com" && u.Host!="akakce.com") return null;
+                return u.AbsoluteUri;
+            }
+            var found = products.Select(x=>new {
+                code=x.Value<long?>("code")??0,
+                name=x.Value<string>("name"),
+                brand=x.Value<string>("mkName"),
+                price=x.Value<decimal?>("price")??0,
+                url=SafeUrl(x.Value<string>("url"),true),
+                imageUrl=SafeUrl(x.Value<string>("imageUrl"),false)
+            }).Where(x=>x.code>0&&x.price>0&&!string.IsNullOrWhiteSpace(x.name))
+                .OrderBy(x=>x.price).Take(20).ToList();
+            return Results.Json(new { candidates=found, count=found.Count });
+        } catch (OperationCanceledException) { return Results.Json(new { error="REQUEST_TIMEOUT" },statusCode:503); }
+          catch (Exception ex) { Console.WriteLine("AKAKCE_SEARCH_ERROR "+ex.GetType().Name); return Results.Json(new { error="SEARCH_FAILED" },statusCode:502); }
+        finally { gate.Release(); }
+    });
+}
+static bool AkakceRobotsAllowed(string robots, string path) {
+    var groups = new List<(List<string> Agents,List<(bool Allow,string Pattern)> Rules)>();
+    List<string>? agents = null;
+    List<(bool Allow,string Pattern)>? rules = null;
+    foreach (var raw in robots.Split('\n')) {
+        var line = raw.Split('#',2)[0].Trim();
+        var parts=line.Split(':',2);
+        if(parts.Length!=2)continue;
+        var k=parts[0].Trim().ToLowerInvariant();var v=parts[1].Trim();
+        if(k=="user-agent"){
+            if(agents==null||rules!.Count>0){agents=new();rules=new();groups.Add((agents,rules));}
+            agents.Add(v);
+        }else if((k=="allow"||k=="disallow")&&rules!=null&&v.Length>0)rules.Add((k=="allow",v));
+    }
+    const string agent="OzonResearch";
+    int specificity=groups.SelectMany(g=>g.Agents).Where(a=>a!="*"&&agent.Contains(a,StringComparison.OrdinalIgnoreCase)).Select(a=>a.Length).DefaultIfEmpty(0).Max();
+    var matches=groups.Where(g=>g.Agents.Any(a=>specificity==0?a=="*":a.Length==specificity&&agent.Contains(a,StringComparison.OrdinalIgnoreCase))).SelectMany(g=>g.Rules)
+        .Where(r=>System.Text.RegularExpressions.Regex.IsMatch(path,"^"+System.Text.RegularExpressions.Regex.Escape(r.Pattern.TrimEnd('$')).Replace("\\*",".*")+(r.Pattern.EndsWith('$')?"$":"")))
+        .OrderByDescending(r=>r.Pattern.Replace("*","").TrimEnd('$').Length).ThenByDescending(r=>r.Allow).ToList();
+    return matches.Count==0||matches[0].Allow;
 }
