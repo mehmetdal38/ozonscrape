@@ -534,7 +534,9 @@ static async Task RunResearchWorker(CancellationToken ct)
                 lease=claim.Value<string>("lease")??throw new InvalidOperationException("Lease missing");
                 p=claim["product"] as JObject??throw new InvalidOperationException("Product missing");
                 var sku=p["Sku"]?.ToString()??"";
-                var q=ResearchRules.Query(p);
+                // A review may supply one alternative search. Identity checks are unchanged.
+                var hint=p.Value<string>("ResearchReviewQuery")?.Trim();
+                var q=!string.IsNullOrWhiteSpace(hint)&&hint.Length<=200&&!hint.Any(char.IsControl)?hint:ResearchRules.Query(p);
                 if(string.IsNullOrWhiteSpace(q)||q.Length>200)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
                 if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||(p["PreparedQueries"] as JArray)?.FirstOrDefault()?.Value<string>()!=q)
                 {
