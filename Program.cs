@@ -468,7 +468,7 @@ static async Task RunCollectionWorker(CancellationToken ct)
     client.DefaultRequestHeaders.Add("X-Research-Key",key);
     client.DefaultRequestHeaders.Add("X-Collection-Worker","1");
     const string url="https://ozonresearch.space.fast/api/research/worker";
-    Console.WriteLine("COLLECTION_WORKER_STARTED mode=sequential completion-delay=1s");
+    Console.WriteLine("COLLECTION_WORKER_STARTED mode=sequential completion-delay=1s paused-poll=5s");
     while(!ct.IsCancellationRequested)
     {
         long wait=1000;
@@ -487,14 +487,20 @@ static async Task RunCollectionWorker(CancellationToken ct)
             else
             {
                 var result=JObject.Parse(await r.Content.ReadAsStringAsync(ct));
-                if(result.Value<bool?>("paused")==true||result.Value<bool?>("done")==true||result.Value<bool?>("creditsExhausted")==true)wait=300000;
+                if(result.Value<bool?>("creditsExhausted")==true)wait=300000;
+                else if(result.Value<bool?>("paused")==true||result.Value<bool?>("done")==true)wait=5000;
                 else if(result.Value<bool?>("waiting")==true)
                     wait=Math.Max(1000,(result.Value<long?>("next")??0)-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 else if(result.Value<bool?>("busy")==true)wait=2000;
                 else if(result["error"]!=null)
                 {
-                    wait=Math.Max(60000,result.Value<long?>("retryMs")??900000);
-                    Console.WriteLine("COLLECTION_WORKER_ERROR "+result.Value<string>("error"));
+                    var error=result.Value<string>("error")??"";
+                    var retryMs=result.Value<long?>("retryMs");
+                    // A stopped empty-list scan is not a transport/rate-limit failure.
+                    // Poll the server for an explicit restart; it enforces the persisted cooldown.
+                    wait=retryMs.GetValueOrDefault()<=0 && error.StartsWith("Arama sonuçları yok; sayfa ",StringComparison.Ordinal)
+                        ?5000:Math.Max(60000,retryMs??900000);
+                    Console.WriteLine("COLLECTION_WORKER_ERROR "+error+" retryMs="+wait);
                 }
                 else if(result.Value<int?>("http")==200)
                     Console.WriteLine("COLLECTION_WORKER_RESULT brand="+result.Value<string>("brand")+" page="+result.Value<int?>("page")+" added="+result.Value<int?>("added")+" credits="+result.Value<string>("remainingCredits"));
