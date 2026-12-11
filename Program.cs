@@ -135,7 +135,7 @@ static string? SafeLocation(string? raw, Uri original) {
     // Log the destination and query names; omit opaque query values and any credentials.
     var query = string.Join("&", uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries).Select(part => {
         var pair = part.Split('=', 2);
-        return pair[0] + "=" + (pair[0] == "__rr" && pair.Length == 2 && int.TryParse(pair[1], out _) ? pair[1] : "[redacted]");
+        return pair[0];
     }));
     return uri.GetLeftPart(UriPartial.Path) + (query.Length == 0 ? "" : "?" + query);
 }
@@ -390,15 +390,45 @@ static void MapAkakce(WebApplication app) {
                 if (product && u.Host!="www.akakce.com" && u.Host!="akakce.com") return null;
                 return u.AbsoluteUri;
             }
+            // Only use product-page links actually present in the response.
+            var productLinks = new Dictionary<string,string>(StringComparer.Ordinal);
+            string? DetailLink(string? raw,string? code=null) {
+                var safe=SafeUrl(raw,true);
+                if(safe==null||!Uri.TryCreate(safe,UriKind.Absolute,out var uri))return null;
+                var m=System.Text.RegularExpressions.Regex.Match(uri.AbsolutePath,@",(\d+)\.html$",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if(!m.Success||(code!=null&&m.Groups[1].Value!=code))return null;
+                return uri.GetLeftPart(UriPartial.Path);
+            }
+            foreach(var anchor in doc.DocumentNode.SelectNodes("//*[@href or @data-href]")?.AsEnumerable()??Enumerable.Empty<HtmlNode>()) {
+                foreach(var attr in new[]{"href","data-href"}) {
+                    var link=DetailLink(HtmlEntity.DeEntitize(anchor.GetAttributeValue(attr,"")));
+                    if(link==null)continue;
+                    var code=System.Text.RegularExpressions.Regex.Match(link,@",(\d+)\.html$",System.Text.RegularExpressions.RegexOptions.IgnoreCase).Groups[1].Value;
+                    productLinks.TryAdd(code,link);
+                }
+            }
+            string? FindDetail(JToken x) {
+                var code=x.Value<long?>("code")?.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if(string.IsNullOrEmpty(code))return null;
+                var direct=DetailLink(x.Value<string>("url"),code);
+                if(direct!=null)return direct;
+                if(x is JContainer container)foreach(var v in container.Descendants().OfType<JValue>()) {
+                    if(v.Type!=JTokenType.String)continue;
+                    direct=DetailLink(v.Value<string>(),code);
+                    if(direct!=null)return direct;
+                }
+                return productLinks.TryGetValue(code,out var link)?link:null;
+            }
             var found = products.Select(x=>new {
                 code=x.Value<long?>("code")??0,
                 name=x.Value<string>("name"),
                 brand=x.Value<string>("mkName"),
                 price=x.Value<decimal?>("price")??0,
-                url=SafeUrl(x.Value<string>("url"),true),
+                url=FindDetail(x),
                 imageUrl=SafeUrl(x.Value<string>("imageUrl"),false)
             }).Where(x=>x.code>0&&x.price>0&&!string.IsNullOrWhiteSpace(x.name))
-                .OrderBy(x=>x.price).Take(20).ToList();
+                .OrderByDescending(x=>x.url!=null).ThenBy(x=>x.price).Take(20).ToList();
+            Console.WriteLine("AKAKCE_DETAIL_LINKS "+found.Count(x=>x.url!=null)+"/"+found.Count);
             return Results.Json(new { candidates=found, count=found.Count, minIntervalSeconds=intervalSeconds });
         } catch (OperationCanceledException) { return Results.Json(new { error="REQUEST_TIMEOUT" },statusCode:503); }
           catch (Exception ex) { Console.WriteLine("AKAKCE_SEARCH_ERROR "+ex.GetType().Name); return Results.Json(new { error="SEARCH_FAILED" },statusCode:502); }
@@ -481,6 +511,7 @@ static async Task RunResearchWorker(CancellationToken ct)
     {
         if(!Uri.TryCreate(value?.ToString(),UriKind.Absolute,out var uri)||uri.Scheme!="https")return null;
         if(product&&uri.Host!="akakce.com"&&uri.Host!="www.akakce.com")return null;
+        if(product&&!System.Text.RegularExpressions.Regex.IsMatch(uri.AbsolutePath,@",\d+\.html$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return null;
         return uri.AbsoluteUri;
     }
     int consecutiveMissingLists=0;
@@ -552,6 +583,8 @@ static async Task RunResearchWorker(CancellationToken ct)
                         if(reason.Length>250)reason=reason[..250];
                         trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"score",score},{"matched",m.Value<bool?>("matched")==true},{"reason",reason}});
                         if(m.Value<bool?>("matched")!=true||score<95)continue;
+                        var direct=SafeHttps(x["url"],true);
+                        if(direct==null||!Uri.TryCreate(direct,UriKind.Absolute,out var directUri)||!directUri.AbsolutePath.EndsWith(","+x["code"]?.ToString()+".html",StringComparison.OrdinalIgnoreCase))continue;
                         if(best==null||x.Value<decimal>("price")<best.Value<decimal>("price")||(x.Value<decimal>("price")==best.Value<decimal>("price")&&score>best.Value<double>("score")))
                         {
                             best=(JObject)x.DeepClone();
@@ -566,7 +599,8 @@ static async Task RunResearchWorker(CancellationToken ct)
                 // Preserve a valid match found before this migration, without issuing further searches.
                 var hit=p["ResearchBest"] as JObject;
                 var hitScore=hit?.Value<double?>("score")??0;
-                bool matched=hit!=null&&hitScore>=95&&hitScore<=100&&hit.Value<decimal?>("price") is >0;
+                var hitUrl=SafeHttps(hit?["url"],true);
+                bool matched=hit!=null&&hitScore>=95&&hitScore<=100&&hit.Value<decimal?>("price") is >0&&hitUrl!=null&&Uri.TryCreate(hitUrl,UriKind.Absolute,out var hitUri)&&hitUri.AbsolutePath.EndsWith(","+hit["code"]?.ToString()+".html",StringComparison.OrdinalIgnoreCase);
                 p["AkakceStatus"]=matched?"Matched":"NoMatch";
                 p["IsMatched"]=matched;p["IsAkakceChecked"]=true;
                 p["AkakceCheckedAt"]=DateTimeOffset.UtcNow.ToString("o");
