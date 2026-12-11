@@ -593,9 +593,15 @@ static async Task RunResearchWorker(CancellationToken ct)
                 lease=claim.Value<string>("lease")??throw new InvalidOperationException("Lease missing");
                 p=claim["product"] as JObject??throw new InvalidOperationException("Product missing");
                 var sku=p["Sku"]?.ToString()??"";
-                var queries=ResearchRules.Queries(p);
-                if(queries.Length==0)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
                 var prepared=p["PreparedQueries"] as JArray;
+                string[] queries;
+                if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||prepared==null||prepared.Count==0)
+                {
+                    var translated=await Bridge("translate",lease);
+                    queries=(translated["queries"] as JArray??new JArray()).Values<string>().Where(x=>!string.IsNullOrWhiteSpace(x)&&x.Length<=200).Concat(ResearchRules.Queries(p)).Distinct(StringComparer.OrdinalIgnoreCase).Take(3).ToArray();
+                    if(queries.Length==0)throw new InvalidOperationException("Ürün arama sorgusu oluşturulamadı");
+                }
+                else queries=prepared.Values<string>().ToArray()!;
                 if(p.Value<string>("ResearchEngine")!=ResearchRules.Engine||prepared==null||!prepared.Values<string>().SequenceEqual(queries))
                 {
                     p["QueryIndex"]=0;
@@ -614,6 +620,8 @@ static async Task RunResearchWorker(CancellationToken ct)
                     consecutiveMissingLists=0;
                     if(a["candidates"] is not JArray source)throw new InvalidOperationException("Akakce candidates missing");
                     searchCooldown=(long)Math.Ceiling(Math.Clamp(a.Value<double?>("minIntervalSeconds")??10,10,86400)*1000);
+                    var ai=source.Count>0?await Bridge("match",lease,result:new JObject{{"candidates",new JArray(source.OfType<JObject>().Take(20).Select(x=>new JObject{{"code",x["code"]?.DeepClone()},{"name",x["name"]?.DeepClone()},{"brand",x["brand"]?.DeepClone()},{"url",x["url"]?.DeepClone()},{"price",x["price"]?.DeepClone()}}))}}):new JObject{{"matches",new JArray()}};
+                    if(ai["matches"] is not JArray aiMatches)throw new InvalidOperationException("Groq matches missing");
                     JObject? best=null;
                     var trace=p["ResearchTrace"]?["matches"] as JArray??new JArray();
                     trace=(JArray)trace.DeepClone();
@@ -623,10 +631,13 @@ static async Task RunResearchWorker(CancellationToken ct)
                         if(string.IsNullOrWhiteSpace(x.Value<string>("name"))||x.Value<decimal?>("price") is not >0||string.IsNullOrWhiteSpace(x["code"]?.ToString()))continue;
                         var candidate=new JObject{{"code",x["code"]?.DeepClone()},{"name",x.Value<string>("name")},{"brand",x.Value<string>("brand")},{"price",x.Value<decimal>("price")},{"url",SafeHttps(x["url"],true)},{"imageUrl",SafeHttps(x["imageUrl"])}};
                         var result=ResearchRules.Match(p,candidate);
-                        current.Add(new JObject{{"code",candidate["code"]?.DeepClone()},{"name",candidate.Value<string>("name")},{"url",candidate.Value<string>("url")},{"price",candidate["price"]?.DeepClone()},{"score",result.Score},{"matched",result.Score>=95},{"reason",result.Reason},{"queryIndex",index}});
-                        if(result.Score>=95&&(best==null||candidate.Value<decimal>("price")<best.Value<decimal>("price")))
+                        var verdict=aiMatches.OfType<JObject>().FirstOrDefault(v=>v["code"]?.ToString()==candidate["code"]?.ToString());
+                        var aiScore=verdict?.Value<double?>("score")??0;
+                        bool accepted=verdict?.Value<bool?>("matched")==true&&aiScore>=95&&aiScore<=100&&result.Score>=95&&candidate.Value<string>("url")!=null;
+                        current.Add(new JObject{{"code",candidate["code"]?.DeepClone()},{"name",candidate.Value<string>("name")},{"url",candidate.Value<string>("url")},{"price",candidate["price"]?.DeepClone()},{"score",aiScore},{"rulesScore",result.Score},{"matched",accepted},{"reason",verdict?.Value<string>("reason")},{"rulesReason",result.Reason},{"queryIndex",index}});
+                        if(accepted&&(best==null||candidate.Value<decimal>("price")<best.Value<decimal>("price")))
                         {
-                            best=candidate;best["score"]=result.Score;best["reason"]=result.Reason;best["query"]=q;
+                            best=candidate;best["score"]=aiScore;best["reason"]=verdict?.Value<string>("reason");best["query"]=q;
                         }
                     }
                     foreach(var item in current.OrderByDescending(x=>x.Value<int>("score")).Take(8))trace.Add(item);
@@ -740,7 +751,7 @@ static async Task RunResearchWorker(CancellationToken ct)
 
 static class ResearchRules
 {
-    const string Version="rules-v4";
+    const string Version="groq-rules-v5";
     static readonly (string Key,string Pattern,string Query)[] Series={
         ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
         ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
