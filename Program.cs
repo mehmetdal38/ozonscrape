@@ -517,7 +517,7 @@ static async Task RunResearchWorker(CancellationToken ct)
     }
     int consecutiveMissingLists=0;
     ResearchRules.SelfTest();
-    Console.WriteLine("RESEARCH_WORKER_STARTED rules-v1");
+    Console.WriteLine("RESEARCH_WORKER_STARTED "+ResearchRules.Engine);
     while(!ct.IsCancellationRequested)
     {
         string? lease=null;
@@ -579,7 +579,7 @@ static async Task RunResearchWorker(CancellationToken ct)
                     {
                         var result=ResearchRules.Match(p,x);
                         var score=result.Score;
-                        trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"score",score},{"matched",score>=95},{"reason",result.Reason}});
+                        trace.Add(new JObject{{"code",x["code"]?.DeepClone()},{"name",x.Value<string>("name")},{"url",x.Value<string>("url")},{"score",score},{"matched",score>=95},{"reason",result.Reason}});
                         if(score<95)continue;
                         if(best==null||x.Value<decimal>("price")<best.Value<decimal>("price")||(x.Value<decimal>("price")==best.Value<decimal>("price")&&score>best.Value<double>("score")))
                         {
@@ -656,7 +656,7 @@ static async Task RunResearchWorker(CancellationToken ct)
 
 static class ResearchRules
 {
-    const string Version="rules-v1";
+    const string Version="rules-v2";
     static readonly (string Key,string Pattern,string Query)[] Series={
         ("pitt graphite matt",@"\bpitt\s+graphite\s+matt\b","Pitt Graphite Matt"),
         ("pitt graphite",@"\bpitt\s+graphite\b(?!\s+matt\b)","Pitt Graphite"),
@@ -781,6 +781,29 @@ static class ResearchRules
         if(pieces.Count<=1)Add(string.Join(" ",Regex.Matches(raw,@"[A-Za-z0-9][A-Za-z0-9\-]*").Select(m=>m.Value).Take(8)));
         var qstr=string.Join(" ",pieces);return qstr.Length<=200?qstr:qstr[..200].Trim();
     }
+    // Reviewed evidence may fill missing attributes, never override a contradictory title.
+    static JObject? ReviewedDetails(JObject p,JObject x)
+    {
+        if(p["ResearchReviewedDetails"] is not JArray items)return null;
+        foreach(var e in items.OfType<JObject>())
+        {
+            if(e.Value<string>("sourceName")!=p.Value<string>("Name")||
+               e.Value<string>("brand")!=p.Value<string>("Brand")||
+               e["candidateCode"]?.ToString()!=x["code"]?.ToString()||
+               Words(e.Value<string>("candidateTitle"))!=Words(x.Value<string>("name")))continue;
+            if(!Uri.TryCreate(e.Value<string>("productUrl"),UriKind.Absolute,out var a)||
+               !Uri.TryCreate(x.Value<string>("url"),UriKind.Absolute,out var b)||
+               !Uri.TryCreate(e.Value<string>("catalogUrl"),UriKind.Absolute,out var catalog)||
+               a.Scheme!="https"||b.Scheme!="https"||catalog.Scheme!="https"||
+               (a.Host!="www.akakce.com"&&a.Host!="akakce.com")||
+               (b.Host!="www.akakce.com"&&b.Host!="akakce.com")||
+               Uri.UnescapeDataString(a.AbsolutePath)!=Uri.UnescapeDataString(b.AbsolutePath)||
+               !Regex.IsMatch(e.Value<string>("manufacturerCode")??"",@"^[a-zA-Z0-9-]{5,25}$"))continue;
+            return e;
+        }
+        return null;
+    }
+
     public static (int Score,string Reason) Match(JObject p,JObject x)
     {
         var raw=p.Value<string>("Name")??"";var target=x.Value<string>("name")??"";var brand=p.Value<string>("Brand")??"";
@@ -806,13 +829,23 @@ static class ResearchRules
         var sv=Tags(raw,Variants);var tv=Tags(target,Variants);
         var urlTags=Tags(Uri.UnescapeDataString(u.AbsolutePath).Replace('-',' '),Variants);
         foreach(var key in new[]{"wood","metal box","cardboard"})if(urlTags.Contains(key))tv.Add(key);
+        var evidence=ReviewedDetails(p,x);
+        var package=evidence?.Value<string>("packaging");
+        var packages=new[]{"wood","metal box","cardboard"};
+        if(package!=null&&packages.Contains(package)&&sv.Contains(package)&&!tv.Overlaps(packages))tv.Add(package);
         if(!sv.SetEquals(tv))return (90,"Renk, kutu veya varyant farklı/belirsiz");
-        if(!Grades(raw).SetEquals(Grades(target)))return (90,"Kalem derecesi farklı/belirsiz");
+        var sg=Grades(raw);var tg=Grades(target);
+        if(sg.Count==0&&evidence?.Value<string>("sourceGrades") is string grades&&grades.Length<=40)
+        {
+            var confirmed=Grades(grades);
+            if(confirmed.Count>0&&confirmed.SetEquals(tg))sg=confirmed;
+        }
+        if(!sg.SetEquals(tg))return (90,"Kalem derecesi farklı/belirsiz");
         // A model code or recognized family + explicit count/measure is necessary.
         if(sc.Length==0&&(a.Count==0||sq.Count==0&&sm.Count==0))return (90,"Kesin model ve paket kanıtı yetersiz");
         // Multiple source series and sets are never inferred from only a partial family.
         if(Has(s,@"\bнабор\b|\bкомплект\b|\bset\b")&&sq.Count==0&&sc.Length==0)return (90,"Set içeriği belirsiz");
-        return (100,"Kurallar: marka, model, tür, miktar, varyant ve ürün URL kodu uyumlu");
+        return (100,evidence!=null?"Kurallar ve kaynaklı ürün özellikleri uyumlu":"Kurallar: marka, model, tür, miktar, varyant ve ürün URL kodu uyumlu");
     }
     public static void SelfTest()
     {
@@ -840,8 +873,22 @@ static class ResearchRules
             var result=Match(p,x);if((result.Score>=95)==test.Expected)passed++;
             else Console.WriteLine("RULE_SELF_TEST_FAILED "+test.Source+" => "+result.Reason);
         }
-        Console.WriteLine("RULE_SELF_TEST "+passed+"/"+samples.Length);
-        if(passed!=samples.Length)throw new InvalidOperationException("Product rule self-tests failed");
+        var reviewedSource=new JObject{{"Brand","Faber-Castell"},{"Name","Faber-Castell Polychromos 12 цветов металлический кейс"}};
+        var reviewedCandidate=new JObject{{"name","Faber-Castell Polychromos 12'li Kuru Boya Seti"},{"code",123},{"url","https://www.akakce.com/test/en-ucuz-test-fiyati,123.html"}};
+        var baseline=Match(reviewedSource,reviewedCandidate).Score<95;
+        reviewedSource["ResearchReviewedDetails"]=new JArray(new JObject{
+            {"sourceName",reviewedSource.Value<string>("Name")},{"brand","Faber-Castell"},
+            {"candidateCode",123},{"candidateTitle",reviewedCandidate.Value<string>("name")},
+            {"productUrl",reviewedCandidate.Value<string>("url")},{"catalogUrl","https://example.com/catalog/test"},{"manufacturerCode","110012"},{"packaging","metal box"}});
+        var accepted=Match(reviewedSource,reviewedCandidate).Score>=95;
+        reviewedCandidate["name"]="Faber-Castell Polychromos Ahşap Kutulu 12'li Kuru Boya Seti";
+        var rejected=Match(reviewedSource,reviewedCandidate).Score<95;
+        reviewedCandidate["name"]="Faber-Castell Polychromos 12'li Kuru Boya Seti";
+        reviewedCandidate["code"]=124;reviewedCandidate["url"]="https://www.akakce.com/test/en-ucuz-test-fiyati,124.html";
+        var differentId=Match(reviewedSource,reviewedCandidate).Score<95;
+        passed+=(baseline?1:0)+(accepted?1:0)+(rejected?1:0)+(differentId?1:0);
+        Console.WriteLine("RULE_SELF_TEST "+passed+"/"+(samples.Length+4));
+        if(passed!=samples.Length+4)throw new InvalidOperationException("Product rule self-tests failed");
     }
     public static string Engine=>Version;
 }
