@@ -37,7 +37,9 @@ if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
     });
 }
 MapAkakce(app);
+var batchQueue = AkakceBatchQueue.Register(app);
 await app.StartAsync();
+var batchWorker = batchQueue.RunAsync(app.Lifetime.ApplicationStopping);
 var researchWorker = RunResearchWorker(app.Lifetime.ApplicationStopping);
 var collectionWorker = RunCollectionWorker(app.Lifetime.ApplicationStopping);
 if (Environment.GetEnvironmentVariable("PROBE_ON_START") == "1") {
@@ -51,7 +53,7 @@ if (Environment.GetEnvironmentVariable("PROBE_PROXY_ON_START") == "1") {
     catch (Exception ex) { Console.WriteLine("PROXY_TEST_ERROR " + ex.GetType().Name); }
 }
 await app.WaitForShutdownAsync();
-await Task.WhenAll(researchWorker, collectionWorker);
+await Task.WhenAll(researchWorker, collectionWorker, batchWorker);
 
 static async Task<object> RunProbe(CancellationToken ct) {
     const string baseUrl = "https://www.ozon.ru";
@@ -1154,4 +1156,391 @@ static class ResearchRules
         if(passed!=total)throw new InvalidOperationException("Product rule self-tests failed");
     }
     public static string Engine=>Version;
+}
+
+
+sealed class AkakceBatchQueue {
+    static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    const int MaxItemsPerBatch = 1000, MaxOutstanding = 10000, MaxFetchAttempts = 3, MaxDeliveryAttempts = 8;
+    readonly object sync = new();
+    readonly Dictionary<string, Batch> batches = new(StringComparer.Ordinal);
+    readonly HttpClient reader = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(70), MaxResponseContentBufferSize = 64L * 1024 * 1024 };
+    readonly HttpClient webhook = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+    readonly string? root;
+    Control control = new();
+    volatile bool storageReady;
+    DateTimeOffset nextCleanup = DateTimeOffset.MinValue;
+    sealed class Control {
+        public Control() {}
+        public string? PauseReason {get;set;}
+        public DateTimeOffset? ResumeAfter {get;set;}
+        public DateTimeOffset NextFetchAt {get;set;}
+    }
+    sealed class BatchRequest {
+        public BatchRequest() {}
+        public string? BatchId {get;set;}
+        public List<RequestItem>? Items {get;set;}
+    }
+    sealed class RequestItem {
+        public RequestItem() {}
+        public string? ProductId {get;set;}
+        public string? Url {get;set;}
+    }
+    sealed class Batch {
+        public Batch() {}
+        public string BatchId {get;set;} = "";
+        public DateTimeOffset CreatedAt {get;set;}
+        public DateTimeOffset UpdatedAt {get;set;}
+        public List<Item> Items {get;set;} = new();
+    }
+    sealed class Item {
+        public Item() {}
+        public int Index {get;set;}
+        public string ProductId {get;set;} = "";
+        public string Url {get;set;} = "";
+        public string State {get;set;} = "queued";
+        public int FetchAttempts {get;set;}
+        public int DeliveryAttempts {get;set;}
+        public int RateLimitCount {get;set;}
+        public DateTimeOffset NextAt {get;set;}
+        public DateTimeOffset? CheckedAt {get;set;}
+        public int? StatusCode {get;set;}
+        public string? Error {get;set;}
+        public int? WebhookStatusCode {get;set;}
+    }
+    AkakceBatchQueue() {
+        var mount = Environment.GetEnvironmentVariable("RAILWAY_VOLUME_MOUNT_PATH");
+        if (string.IsNullOrEmpty(mount) || !Directory.Exists(mount)) {
+            Console.WriteLine("AKAKCE_BATCH_VOLUME_NOT_MOUNTED"); return;
+        }
+        root = Path.Combine(mount, "akakce-batch-v1");
+        try {
+            Directory.CreateDirectory(root);
+            if (File.Exists(ControlPath)) control = JsonSerializer.Deserialize<Control>(File.ReadAllBytes(ControlPath), JsonOptions) ?? throw new IOException("Invalid control");
+            foreach (var file in Directory.EnumerateFiles(root, "batch-*.json")) {
+                var batch = JsonSerializer.Deserialize<Batch>(File.ReadAllBytes(file), JsonOptions) ?? throw new IOException("Invalid batch manifest");
+                if (!ValidId(batch.BatchId) || file != BatchPath(batch.BatchId) || batch.Items.Count > MaxItemsPerBatch) throw new IOException("Invalid batch manifest");
+                batches.Add(batch.BatchId, batch);
+                bool changed = false;
+                foreach (var item in batch.Items) {
+                    string payload = PayloadPath(batch,item);
+                    if (Terminal(item.State)) { if (File.Exists(payload)) File.Delete(payload); continue; }
+                    if (File.Exists(payload)) {
+                        if (item.State != "deliveryPending" && item.State != "deliveryFailed") {
+                            using var doc = JsonDocument.Parse(File.ReadAllBytes(payload));
+                            item.StatusCode = doc.RootElement.GetProperty("statusCode").GetInt32();
+                            item.CheckedAt = doc.RootElement.GetProperty("checkedAt").GetDateTimeOffset();
+                            var error = doc.RootElement.GetProperty("error");
+                            item.Error = error.ValueKind == JsonValueKind.String ? error.GetString() : null;
+                            item.State = "deliveryPending"; item.NextAt = DateTimeOffset.UtcNow; changed = true;
+                        }
+                    } else if (item.State == "processing") {
+                        item.State = "queued"; item.NextAt = DateTimeOffset.UtcNow.AddSeconds(10); changed = true;
+                    } else if (item.State is "deliveryPending" or "deliveryFailed") {
+                        throw new IOException("Missing persisted webhook payload");
+                    }
+                }
+                if (changed) Save(batch);
+            }
+            storageReady = true;
+            Console.WriteLine("AKAKCE_BATCH_STORE_READY " + batches.Count);
+        } catch (Exception ex) {
+            Console.WriteLine("AKAKCE_BATCH_STORE_ERROR " + ex.GetType().Name);
+            storageReady = false;
+        }
+    }
+    string ControlPath => Path.Combine(root!, "control.json");
+    string BatchPath(string id) => Path.Combine(root!, "batch-" + id + ".json");
+    string PayloadPath(Batch b, Item i) => Path.Combine(root!, "event-" + b.BatchId + "-" + i.Index.ToString("D4") + ".json");
+    static bool Terminal(string state) => state is "completed" or "failed" or "cancelled";
+    static bool ValidId(string? id) => id is not null && Regex.IsMatch(id, @"^[A-Za-z0-9_-]{1,64}$");
+    static string? CanonicalUrl(string? url) {
+        if (string.IsNullOrWhiteSpace(url) || url.Length > 2048 || !Uri.TryCreate(url,UriKind.Absolute,out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo) ||
+            (uri.Host != "www.akakce.com" && uri.Host != "akakce.com") ||
+            !Regex.IsMatch(uri.AbsolutePath, @"^/[^/]+/[^/]+,\d+\.html$", RegexOptions.IgnoreCase)) return null;
+        return "https://www.akakce.com" + uri.AbsolutePath;
+    }
+    static bool AccessAllowed() => Environment.GetEnvironmentVariable("AKAKCE_ACCESS_AUTHORIZED") == "1";
+    static bool Authorized(HttpContext ctx) {
+        var key = Environment.GetEnvironmentVariable("AKAKCE_PRODUCT_KEY");
+        return !string.IsNullOrEmpty(key) && CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(key),Encoding.UTF8.GetBytes(ctx.Request.Headers["X-Product-Key"].ToString()));
+    }
+    static bool WebhookConfig(out Uri? url, out string key) {
+        url = null;
+        key = Environment.GetEnvironmentVariable("AKAKCE_WEBHOOK_KEY") ?? "";
+        return key.Length >= 32 && Uri.TryCreate(Environment.GetEnvironmentVariable("AKAKCE_WEBHOOK_URL"),UriKind.Absolute,out url)
+            && url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort && string.IsNullOrEmpty(url.UserInfo) && string.IsNullOrEmpty(url.Fragment) &&
+            Uri.CheckHostName(url.Host) == UriHostNameType.Dns && url.Host.Contains('.') && !url.Host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase);
+    }
+    // Atomic durable replacement; manifests and callback bodies share the mounted volume.
+    static void WriteAtomic(string path, byte[] bytes) {
+        string temp = path + ".tmp";
+        using(var stream = new FileStream(temp,FileMode.Create,FileAccess.Write,FileShare.None)) {
+            stream.Write(bytes); stream.Flush(true);
+        }
+        File.Move(temp,path,true);
+    }
+    void Save(Batch batch) { batch.UpdatedAt = DateTimeOffset.UtcNow; WriteAtomic(BatchPath(batch.BatchId),JsonSerializer.SerializeToUtf8Bytes(batch,JsonOptions)); }
+    void SaveControl() => WriteAtomic(ControlPath,JsonSerializer.SerializeToUtf8Bytes(control,JsonOptions));
+    IResult? Check(HttpContext ctx, bool enqueue=false) {
+        if (!Authorized(ctx)) return Results.Unauthorized();
+        ctx.Response.Headers["Cache-Control"] = "no-store";
+        if (!storageReady) return Results.Json(new {error="BATCH_STORAGE_UNAVAILABLE"},statusCode:503);
+        if (enqueue && !AccessAllowed()) return Results.Json(new {error="AKAKCE_ACCESS_AUTHORIZATION_REQUIRED"},statusCode:403);
+        if (enqueue && !WebhookConfig(out _,out _)) return Results.Json(new {error="WEBHOOK_NOT_CONFIGURED"},statusCode:503);
+        return null;
+    }
+    object Summary(Batch b) {
+        int Count(string s)=>b.Items.Count(i=>i.State==s);
+        var finished=b.Items.All(i=>Terminal(i.State));
+        string status=finished?"finished":b.Items.Any(i=>i.State=="deliveryFailed")?"deliveryFailed":
+            control.PauseReason!=null?"paused":b.Items.Any(i=>i.State=="deliveryPending")?"waitingForWebhook":"running";
+        return new {batchId=b.BatchId,total=b.Items.Count,status,queued=Count("queued"),processing=Count("processing"),
+            completed=Count("completed"),failed=Count("failed"),deliveryPending=Count("deliveryPending"),deliveryFailed=Count("deliveryFailed"),
+            cancelled=Count("cancelled"),pauseReason=control.PauseReason,resumeAfter=control.ResumeAfter,nextFetchAt=control.NextFetchAt,
+            createdAt=b.CreatedAt,updatedAt=b.UpdatedAt};
+    }
+    public static AkakceBatchQueue Register(WebApplication app) {
+        var q = new AkakceBatchQueue();
+        app.MapPost("/akakce/batch", (HttpContext ctx,CancellationToken ct)=>q.Enqueue(ctx,ct));
+        app.MapGet("/akakce/batch", (HttpContext ctx,int? offset,int? limit)=>q.List(ctx,offset,limit));
+        app.MapGet("/akakce/batch/status",(HttpContext ctx)=>q.Status(ctx));
+        app.MapGet("/akakce/batch/{id}",(HttpContext ctx,string id)=>q.Get(ctx,id));
+        app.MapGet("/akakce/batch/{id}/items",(HttpContext ctx,string id,int? offset,int? limit)=>q.Items(ctx,id,offset,limit));
+        app.MapPost("/akakce/batch/{id}/retry-delivery",(HttpContext ctx,string id)=>q.RetryDelivery(ctx,id));
+        app.MapPost("/akakce/batch/{id}/cancel",(HttpContext ctx,string id)=>q.Cancel(ctx,id));
+        app.MapPost("/akakce/batch/pause",(HttpContext ctx)=>q.SetPause(ctx,false));
+        app.MapPost("/akakce/batch/resume",(HttpContext ctx)=>q.SetPause(ctx,true));
+        return q;
+    }
+    async Task<IResult> Enqueue(HttpContext ctx,CancellationToken ct) {
+        var denied=Check(ctx,true); if(denied!=null)return denied;
+        if(ctx.Request.ContentLength>3*1024*1024)return Results.StatusCode(413);
+        var size=ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+        if(size!=null&&!size.IsReadOnly)size.MaxRequestBodySize=3*1024*1024;
+        BatchRequest? request;
+        try { request=await JsonSerializer.DeserializeAsync<BatchRequest>(ctx.Request.Body,JsonOptions,ct); }
+        catch (JsonException) { return Results.BadRequest(new {error="INVALID_JSON"}); }
+        if(request==null||!ValidId(request.BatchId)||request.Items==null||request.Items.Count<1||request.Items.Count>MaxItemsPerBatch)
+            return Results.BadRequest(new {error="INVALID_BATCH",maxItems=MaxItemsPerBatch});
+        var seen=new HashSet<string>(StringComparer.Ordinal);
+        var items=new List<Item>();
+        foreach(var input in request.Items) {
+            if(input==null||string.IsNullOrWhiteSpace(input.ProductId)||input.ProductId.Length>128||!seen.Add(input.ProductId))
+                return Results.BadRequest(new {error="INVALID_OR_DUPLICATE_PRODUCT_ID"});
+            string? url=CanonicalUrl(input.Url);
+            if(url==null)return Results.BadRequest(new {error="INVALID_AKAKCE_PRODUCT_URL",productId=input.ProductId});
+            items.Add(new Item{Index=items.Count,ProductId=input.ProductId,Url=url,NextAt=DateTimeOffset.UtcNow});
+        }
+        lock(sync) {
+            if(batches.TryGetValue(request.BatchId!,out var old)) {
+                if(old.Items.Count!=items.Count||!old.Items.Zip(items).All(x=>x.First.ProductId==x.Second.ProductId&&x.First.Url==x.Second.Url))
+                    return Results.Conflict(new {error="BATCH_ID_CONFLICT"});
+                return Results.Json(Summary(old));
+            }
+            if(batches.Count>=5000||batches.Values.Sum(b=>b.Items.Count(i=>!Terminal(i.State)))+items.Count>MaxOutstanding) {
+                ctx.Response.Headers["Retry-After"]="300";
+                return Results.Json(new {error="QUEUE_CAPACITY_REACHED",maxOutstanding=MaxOutstanding},statusCode:429);
+            }
+            var batch=new Batch{BatchId=request.BatchId!,CreatedAt=DateTimeOffset.UtcNow,Items=items};
+            Save(batch); batches.Add(batch.BatchId,batch);
+            return Results.Json(Summary(batch),statusCode:202);
+        }
+    }
+    IResult Status(HttpContext ctx) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) return Results.Json(new {storageReady,webhookConfigured=WebhookConfig(out _,out _),accessAuthorized=AccessAllowed(),
+            pauseReason=control.PauseReason,resumeAfter=control.ResumeAfter,nextFetchAt=control.NextFetchAt,
+            pending=batches.Values.Sum(b=>b.Items.Count(i=>!Terminal(i.State))),
+            blockedDelivery=batches.Values.Any(b=>b.Items.Any(i=>i.State=="deliveryFailed")),
+            maxItemsPerBatch=MaxItemsPerBatch,maxOutstanding=MaxOutstanding});
+    }
+    IResult List(HttpContext ctx,int? offset,int? limit) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) return Results.Json(new {total=batches.Count,batches=batches.Values.OrderByDescending(b=>b.CreatedAt).Skip(Math.Max(0,offset??0)).Take(Math.Clamp(limit??50,1,100)).Select(Summary).ToArray()});
+    }
+    IResult Get(HttpContext ctx,string id) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) return batches.TryGetValue(id,out var b)?Results.Json(Summary(b)):Results.NotFound();
+    }
+    IResult Items(HttpContext ctx,string id,int? offset,int? limit) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) {
+            if(!batches.TryGetValue(id,out var b))return Results.NotFound();
+            var items=b.Items.Skip(Math.Max(0,offset??0)).Take(Math.Clamp(limit??100,1,100)).Select(i=>new {eventId=EventId(b,i),i.ProductId,i.Url,i.State,i.FetchAttempts,i.RateLimitCount,i.DeliveryAttempts,i.StatusCode,i.Error,i.CheckedAt,i.WebhookStatusCode,i.NextAt}).ToArray();
+            return Results.Json(new {batchId=id,total=b.Items.Count,items});
+        }
+    }
+    IResult Cancel(HttpContext ctx,string id) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) {
+            if(!batches.TryGetValue(id,out var b))return Results.NotFound();
+            foreach(var i in b.Items.Where(i=>i.State=="queued"))i.State="cancelled";
+            Save(b);return Results.Json(Summary(b));
+        }
+    }
+    IResult RetryDelivery(HttpContext ctx,string id) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) {
+            if(!batches.TryGetValue(id,out var b))return Results.NotFound();
+            foreach(var i in b.Items.Where(i=>i.State=="deliveryFailed")) {
+                if(!File.Exists(PayloadPath(b,i)))return Results.Json(new {error="STORED_PAYLOAD_UNAVAILABLE"},statusCode:503);
+                i.State="deliveryPending";i.DeliveryAttempts=0;i.NextAt=DateTimeOffset.UtcNow;
+            }
+            Save(b);return Results.Json(Summary(b));
+        }
+    }
+    IResult SetPause(HttpContext ctx,bool resume) {
+        var denied=Check(ctx);if(denied!=null)return denied;
+        lock(sync) {
+            if(resume) {
+                if(!AccessAllowed())return Results.Json(new {error="AKAKCE_ACCESS_AUTHORIZATION_REQUIRED"},statusCode:403);
+                if(control.ResumeAfter>DateTimeOffset.UtcNow)return Results.Conflict(new {error="PROTECTIVE_COOLDOWN",resumeAfter=control.ResumeAfter});
+                control.PauseReason=null;control.ResumeAfter=null;
+            } else if(control.PauseReason==null) control.PauseReason="OPERATOR_PAUSED";
+            SaveControl();return Results.Json(new {pauseReason=control.PauseReason,resumeAfter=control.ResumeAfter});
+        }
+    }
+    static string EventId(Batch b,Item i)=>b.BatchId+":"+i.Index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    void Cleanup() {
+        if(DateTimeOffset.UtcNow<nextCleanup)return;
+        nextCleanup=DateTimeOffset.UtcNow.AddHours(24);
+        foreach(var b in batches.Values.Where(b=>b.UpdatedAt<DateTimeOffset.UtcNow.AddDays(-30)&&b.Items.All(i=>Terminal(i.State))).ToList()) {
+            File.Delete(BatchPath(b.BatchId));batches.Remove(b.BatchId);
+        }
+    }
+    public async Task RunAsync(CancellationToken ct) {
+        while(!ct.IsCancellationRequested) {
+            try {
+                Batch? b=null;Item? i=null;bool deliver=false;
+                lock(sync) {
+                    if(storageReady&&WebhookConfig(out _,out _)) {
+                        Cleanup();
+                        // Backpressure: retain one undelivered result and never run ahead of a broken receiver.
+                        var pending=batches.Values.SelectMany(b=>b.Items.Where(i=>i.State is "deliveryPending" or "deliveryFailed").Select(i=>(Batch:b,Item:i))).FirstOrDefault();
+                        if(pending.Item!=null) {
+                            if(pending.Item.State=="deliveryPending"&&pending.Item.NextAt<=DateTimeOffset.UtcNow) { b=pending.Batch;i=pending.Item;deliver=true; }
+                        } else if(AccessAllowed()&&control.PauseReason==null&&control.NextFetchAt<=DateTimeOffset.UtcNow) {
+                            var next=batches.Values.OrderBy(b=>b.CreatedAt).SelectMany(b=>b.Items.Where(i=>i.State=="queued"&&i.NextAt<=DateTimeOffset.UtcNow).Select(i=>(Batch:b,Item:i))).FirstOrDefault();
+                            if(next.Item!=null) { b=next.Batch;i=next.Item;i.State="processing";Save(b); }
+                        }
+                    }
+                }
+                if(b!=null&&i!=null) { if(deliver)await Deliver(b,i,ct);else await Fetch(b,i,ct); }
+                else await Task.Delay(1500,ct);
+            } catch(OperationCanceledException) when(ct.IsCancellationRequested) { break; }
+            catch(Exception ex) {
+                // Fail closed on unexpected storage/state errors: never fetch additional pages without durable state.
+                lock(sync)storageReady=false;
+                Console.WriteLine("AKAKCE_BATCH_WORKER_STOPPED "+ex.GetType().Name);
+                break;
+            }
+        }
+    }
+    static int RetryDelay(HttpResponseMessage response,int fallback) {
+        var retry=response.Headers.RetryAfter;
+        double seconds=retry?.Delta?.TotalSeconds??(retry?.Date is DateTimeOffset date?(date-DateTimeOffset.UtcNow).TotalSeconds:fallback);
+        return (int)Math.Clamp(Math.Ceiling(seconds),1,int.MaxValue);
+    }
+    void ExtendFetchHold(DateTimeOffset time) { if(time>control.NextFetchAt)control.NextFetchAt=time; }
+    void PauseProtectively(string reason,DateTimeOffset until) {
+        control.PauseReason=reason;
+        if(control.ResumeAfter==null||until>control.ResumeAfter)control.ResumeAfter=until;
+        ExtendFetchHold(until);
+    }
+    async Task Fetch(Batch b,Item i,CancellationToken ct) {
+        int status=503,delay=60;string? error=null,title=null,html=null;bool localRateLimit=false;
+        if(b.CreatedAt<DateTimeOffset.UtcNow.AddDays(-7)) { status=408;error="QUEUE_EXPIRED"; }
+        else try {
+            var port=Environment.GetEnvironmentVariable("PORT")??"8080";
+            var endpoint="http://127.0.0.1:"+port+"/akakce/product?url="+Uri.EscapeDataString(i.Url);
+            using var request=new HttpRequestMessage(HttpMethod.Get,endpoint);
+            request.Headers.TryAddWithoutValidation("X-Product-Key",Environment.GetEnvironmentVariable("AKAKCE_PRODUCT_KEY")??"");
+            using var response=await reader.SendAsync(request,ct);
+            status=(int)response.StatusCode;
+            delay=RetryDelay(response,60);
+            if(status==200||status>=400) {
+                string json=await response.Content.ReadAsStringAsync(ct);
+                if(!string.IsNullOrWhiteSpace(json))try {
+                    using var doc=JsonDocument.Parse(json);
+                    var r=doc.RootElement;
+                    if(r.TryGetProperty("error",out var e)&&e.ValueKind==JsonValueKind.String)error=e.GetString();
+                    if(status==200) {
+                        title=r.GetProperty("title").GetString();html=r.GetProperty("html").GetString();
+                        if(string.IsNullOrEmpty(html)){status=502;error="PRODUCT_HTML_MISSING";}
+                    }
+                }catch(JsonException) { if(status==200){status=502;error="INVALID_PRODUCT_RESPONSE";} }
+                catch(KeyNotFoundException) { if(status==200){status=502;error="INVALID_PRODUCT_RESPONSE";} }
+            }
+            localRateLimit=status==429&&error==null;
+        } catch(OperationCanceledException) when(ct.IsCancellationRequested) { throw; }
+        catch(Exception ex) when(ex is HttpRequestException or OperationCanceledException) { status=503;error="LOCAL_READER_UNAVAILABLE"; }
+        var now=DateTimeOffset.UtcNow;
+        lock(sync) {
+            ExtendFetchHold(now.AddSeconds(10));
+            if(!localRateLimit)i.FetchAttempts++;
+            if(status==429) {
+                i.RateLimitCount++;
+                ExtendFetchHold(now.AddSeconds(delay));
+                if(delay>=86400)PauseProtectively("PROTECTIVE_COOLDOWN",now.AddSeconds(delay));
+                if(localRateLimit||i.FetchAttempts<MaxFetchAttempts) {
+                    i.State="queued";i.NextAt=now.AddSeconds(delay);SaveControl();Save(b);return;
+                }
+            }
+            bool protective=status is 401 or 403 or 451||error=="ROBOTS_UNAVAILABLE"||
+                (error!=null&&Regex.IsMatch(error,@"^Akakce HTTP 3\d\d$"));
+            if(protective)PauseProtectively(error??("HTTP_"+status),now.AddHours(24));
+            bool transient=status>=500&&!protective;
+            if(transient&&i.FetchAttempts<MaxFetchAttempts) {
+                delay=Math.Max(delay,60*(1<<Math.Min(3,i.FetchAttempts-1)));
+                ExtendFetchHold(now.AddSeconds(delay));i.State="queued";i.NextAt=now.AddSeconds(delay);SaveControl();Save(b);return;
+            }
+            if(status!=200) { html=null;title=null;error??="HTTP_"+status; }
+            // Persist the protective hold before the result so it survives container restart.
+            SaveControl();
+            var body=JsonSerializer.SerializeToUtf8Bytes(new {eventId=EventId(b,i),batchId=b.BatchId,productId=i.ProductId,url=i.Url,
+                statusCode=status,title,html,checkedAt=now,error,fetchAttempts=i.FetchAttempts},JsonOptions);
+            WriteAtomic(PayloadPath(b,i),body);
+            i.StatusCode=status;i.Error=error;i.CheckedAt=now;i.State="deliveryPending";i.NextAt=now;Save(b);
+        }
+    }
+    async Task Deliver(Batch b,Item i,CancellationToken ct) {
+        if(!WebhookConfig(out var destination,out var key))return;
+        byte[] body;
+        lock(sync) {
+            if(i.DeliveryAttempts>=MaxDeliveryAttempts) { i.State="deliveryFailed";Save(b);return; }
+            body=File.ReadAllBytes(PayloadPath(b,i));
+            i.DeliveryAttempts++;Save(b);
+        }
+        int? code=null;int delay=60;bool success=false;bool retryable=true;
+        try {
+            var timestamp=DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+            using var hmac=new HMACSHA256(Encoding.UTF8.GetBytes(key));
+            byte[] prefix=Encoding.UTF8.GetBytes(timestamp+".");
+            hmac.TransformBlock(prefix,0,prefix.Length,prefix,0);
+            hmac.TransformFinalBlock(body,0,body.Length);
+            string signature="sha256="+Convert.ToHexString(hmac.Hash!).ToLowerInvariant();
+            using var req=new HttpRequestMessage(HttpMethod.Post,destination);
+            req.Headers.TryAddWithoutValidation("X-Webhook-Timestamp",timestamp);
+            req.Headers.TryAddWithoutValidation("X-Webhook-Signature",signature);
+            req.Headers.TryAddWithoutValidation("X-Webhook-Event-Id",EventId(b,i));
+            req.Content=new ByteArrayContent(body);req.Content.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            using var response=await webhook.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,ct);
+            code=(int)response.StatusCode;success=response.IsSuccessStatusCode;delay=RetryDelay(response,60);
+            retryable=code==429||code>=500;
+        }catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
+         catch(Exception ex)when(ex is HttpRequestException or OperationCanceledException){retryable=true;}
+        lock(sync) {
+            i.WebhookStatusCode=code;
+            if(success) {
+                i.State=i.StatusCode==200?"completed":"failed";
+                Save(b);File.Delete(PayloadPath(b,i));return;
+            }
+            if(!retryable||i.DeliveryAttempts>=MaxDeliveryAttempts)i.State="deliveryFailed";
+            else { i.State="deliveryPending";i.NextAt=DateTimeOffset.UtcNow.AddSeconds(Math.Max(delay,Math.Min(3600,60*(1<<Math.Min(6,i.DeliveryAttempts-1))))); }
+            Save(b);
+        }
+    }
 }
