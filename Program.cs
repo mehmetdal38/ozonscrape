@@ -309,9 +309,9 @@ static void MapAkakce(WebApplication app) {
         AutomaticDecompression = DecompressionMethods.All
     }) { Timeout = TimeSpan.FromSeconds(25) };
     client.DefaultRequestHeaders.UserAgent.ParseAdd("OzonResearch/1.0");
-    bool IsAuthorized(HttpContext ctx) {
-        var key = Environment.GetEnvironmentVariable("AKAKCE_SERVICE_KEY");
-        var given = ctx.Request.Headers["X-Research-Key"].ToString();
+    bool IsAuthorized(HttpContext ctx, bool product = false) {
+        var key = Environment.GetEnvironmentVariable(product ? "AKAKCE_PRODUCT_KEY" : "AKAKCE_SERVICE_KEY");
+        var given = ctx.Request.Headers[product ? "X-Product-Key" : "X-Research-Key"].ToString();
         return !string.IsNullOrEmpty(key) && CryptographicOperations.FixedTimeEquals(
             Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(given));
     }
@@ -320,10 +320,28 @@ static void MapAkakce(WebApplication app) {
         if (!IsAuthorized(ctx)) return Results.Unauthorized();
         return Results.Json(new { service = "akakce", authorized = AccessAllowed(), minIntervalSeconds = intervalSeconds, direct = true });
     });
-    app.MapGet("/akakce/search", async Task<IResult> (HttpContext ctx, string? q, CancellationToken ct) => {
-        if (!IsAuthorized(ctx)) return Results.Unauthorized();
+    // The product reader uses a separate, opt-in key and the same authorized request gate.
+    app.MapGet("/akakce/search", (HttpContext ctx, string? q, CancellationToken ct) => ReadAkakce(ctx, q, null, false, ct));
+    app.MapGet("/akakce/product", (HttpContext ctx, string? url, CancellationToken ct) => ReadAkakce(ctx, null, url, true, ct));
+
+    async Task<IResult> ReadAkakce(HttpContext ctx, string? q, string? url, bool product, CancellationToken ct) {
+        if (!IsAuthorized(ctx, product)) return Results.Unauthorized();
         if (!AccessAllowed()) return Results.Json(new { error = "AKAKCE_ACCESS_AUTHORIZATION_REQUIRED" }, statusCode: 403);
-        if (string.IsNullOrWhiteSpace(q) || q.Length > 200) return Results.BadRequest(new { error = "Invalid query" });
+        string path;
+        if (product) {
+            if (string.IsNullOrWhiteSpace(url) || url.Length > 2048 ||
+                !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+                !string.IsNullOrEmpty(uri.UserInfo) ||
+                (uri.Host != "www.akakce.com" && uri.Host != "akakce.com") ||
+                !Regex.IsMatch(uri.AbsolutePath, @"^/[^/]+/[^/]+,\d+\.html$", RegexOptions.IgnoreCase))
+                return Results.BadRequest(new { error = "INVALID_AKAKCE_PRODUCT_URL" });
+            // Constrain outbound requests to the fixed trusted host; ignore tracking queries/fragments.
+            path = uri.AbsolutePath;
+        } else {
+            if (string.IsNullOrWhiteSpace(q) || q.Length > 200) return Results.BadRequest(new { error = "Invalid query" });
+            path = "/arama/?q=" + Uri.EscapeDataString(q.Trim());
+        }
         if (!await gate.WaitAsync(0, ct)) {
             ctx.Response.Headers["Retry-After"] = Math.Ceiling(intervalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
             return Results.StatusCode(429);
@@ -333,7 +351,6 @@ static void MapAkakce(WebApplication app) {
                 ctx.Response.Headers["Retry-After"] = Math.Max(1, (int)Math.Ceiling((nextAllowed-DateTimeOffset.UtcNow).TotalSeconds)).ToString();
                 return Results.StatusCode(429);
             }
-            var path = "/arama/?q=" + Uri.EscapeDataString(q.Trim());
             if (robots == null || DateTimeOffset.UtcNow >= robotsUntil) {
                 using var rr = await client.GetAsync("https://www.akakce.com/robots.txt", ct);
                 if (!rr.IsSuccessStatusCode) {
@@ -360,7 +377,8 @@ static void MapAkakce(WebApplication app) {
                 return Results.Json(new { error = "ROBOTS_DISALLOWED" }, statusCode: 403);
             }
             nextAllowed = DateTimeOffset.UtcNow.AddSeconds(intervalSeconds);
-            using var response = await client.GetAsync("https://www.akakce.com" + path, ct);
+            using var response = await client.GetAsync("https://www.akakce.com" + path,
+                product ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct);
             int status = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode) {
                 if (status == 429) {
@@ -374,13 +392,27 @@ static void MapAkakce(WebApplication app) {
                 }
                 return Results.Json(new { error = "Akakce HTTP " + status }, statusCode: status is >=400 and <=599 ? status : 503);
             }
+            if (product) {
+                if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                    return Results.Json(new { error = "PRODUCT_HTML_EXPECTED" }, statusCode: 502);
+                using var bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                bodyDeadline.CancelAfter(TimeSpan.FromSeconds(25));
+                await response.Content.LoadIntoBufferAsync(8L * 1024 * 1024, bodyDeadline.Token);
+            }
             var html = await response.Content.ReadAsStringAsync(ct);
             var doc = new HtmlDocument();
             doc.LoadHtml(html);
             var title = doc.DocumentNode.SelectSingleNode("//title")?.InnerText ?? "";
-            if (new[]{"captcha","access denied","challenge","just a moment","verify","robot"}.Any(x=>title.Contains(x,StringComparison.OrdinalIgnoreCase))) {
+            if (new[]{"captcha","access denied","challenge","just a moment","verify","robot"}.Any(x=>title.Contains(x,StringComparison.OrdinalIgnoreCase)) ||
+                (product && (title.Contains("attention required", StringComparison.OrdinalIgnoreCase) ||
+                response.Headers.Contains("cf-mitigated")))) {
                 nextAllowed = DateTimeOffset.UtcNow.AddHours(24);
                 return Results.Json(new { error = "AKAKCE_ACCESS_CHALLENGE" }, statusCode:403);
+            }
+            if (product) {
+                if (string.IsNullOrWhiteSpace(title)) return Results.Json(new { error = "PRODUCT_HTML_INVALID" }, statusCode: 502);
+                ctx.Response.Headers["Cache-Control"] = "no-store";
+                return Results.Json(new { status, url = "https://www.akakce.com" + path, title = HtmlEntity.DeEntitize(title), html });
             }
             var node = doc.DocumentNode.SelectSingleNode("//astro-island[contains(@component-url,'SearchWrapper')]");
             if (node == null) return Results.Json(new { error = "SEARCH_FORMAT_CHANGED" }, statusCode:502);
@@ -460,9 +492,9 @@ static void MapAkakce(WebApplication app) {
             Console.WriteLine("AKAKCE_DETAIL_LINKS "+found.Count(x=>x.url!=null)+"/"+found.Count);
             return Results.Json(new { candidates=found, count=found.Count, minIntervalSeconds=intervalSeconds });
         } catch (OperationCanceledException) { return Results.Json(new { error="REQUEST_TIMEOUT" },statusCode:503); }
-          catch (Exception ex) { Console.WriteLine("AKAKCE_SEARCH_ERROR "+ex.GetType().Name); return Results.Json(new { error="SEARCH_FAILED" },statusCode:502); }
+          catch (Exception ex) { Console.WriteLine((product ? "AKAKCE_PRODUCT_ERROR " : "AKAKCE_SEARCH_ERROR ")+ex.GetType().Name); return Results.Json(new { error=product ? "PRODUCT_READ_FAILED" : "SEARCH_FAILED" },statusCode:502); }
         finally { gate.Release(); }
-    });
+    }
 }
 static bool AkakceRobotsAllowed(string robots, string path) {
     var groups = new List<(List<string> Agents,List<(bool Allow,string Pattern)> Rules)>();
